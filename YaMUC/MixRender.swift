@@ -1,0 +1,317 @@
+import Foundation
+import AVFoundation
+import Accelerate
+
+/// The automix's moves, moment by moment, as plain numbers: the live mix and the rendered one follow the same script.
+struct MixScript: Sendable {
+    enum Style: Sendable { case fade, blend, echo }
+    /// On the playing track: the mix starts, the next track takes over, the mix ends; when the next track comes in.
+    let start: Double, swap: Double, end: Double, inAt: Double
+    /// Where the next track starts, and the playing track's beat.
+    let nextStart: Double, beat: Double
+    /// The next track's speed against this one's, and this one's speed once it has reached the next one's tempo.
+    let rate: Float, outSpeed: Float
+    let style: Style
+
+    var length: Double { max(0.001, end - start) }
+
+    /// The tempo glides from this track's to the next one's between the mix start and the swap, both decks locked
+    /// together: (this track's speed, the next one's) at `pos`. Before and after, nothing changes.
+    func speeds(_ pos: Double) -> (out: Float, inn: Float) {
+        let t = Float(min(1, max(0, (pos - start) / max(0.001, swap - start))))
+        let o = 1 + (outSpeed - 1) * t * t * (3 - 2 * t)
+        return (o, o * rate)
+    }
+
+    struct Deck { var volume: Float = 1; var knobs = BassKnob.Knobs() }
+
+    /// Both decks' levels and DJ controls at `pos` on the playing track.
+    func levels(_ pos: Double) -> (out: Deck, inn: Deck) {
+        var o = Deck(), i = Deck(volume: 0, knobs: BassKnob.Knobs(lowDB: -26))
+        let k = min(1, max(0, (pos - start) / length))
+        let swapped = pos >= swap
+        let lead = min(1, max(0, (pos - start) / max(0.001, swap - start)))
+        switch style {
+        case .fade:
+            o.volume = Float(cos(k * .pi / 2))
+            i = Deck(volume: Float(sin(k * .pi / 2)))
+        case .blend:
+            if !swapped {
+                // The intro comes up fast under the playing track, without its bass.
+                if pos >= inAt { i.volume = Float(0.9 * sqrt(min(1, lead / 0.25))) }
+            } else {
+                // The basses change places on the downbeat; the old track is filtered out and fades.
+                let t = min(1, max(0, (pos - swap) / max(0.001, end - swap)))
+                i = Deck()
+                o.knobs.lowDB = -26
+                o.knobs.highPassHz = Float(40 * pow(1500.0 / 40.0, t))
+                o.volume = Float(cos(t * .pi / 2))
+            }
+        case .echo:
+            let lastBar = swap - 4 * beat
+            let echoSec = Float(min(1.2, max(0.15, beat)))
+            if !swapped {
+                if inAt < lastBar, pos >= inAt { i.volume = Float(0.85 * sqrt(min(1, lead / 0.25))) }
+                if pos >= lastBar {
+                    // The last bar: the filter sweeps up; the last beat goes into the echo.
+                    let t = min(1, max(0, (pos - lastBar) / max(0.001, swap - lastBar)))
+                    o.knobs.highPassHz = Float(30 * pow(800.0 / 30.0, t))
+                    o.knobs.echoSec = echoSec
+                    o.knobs.echoSend = t >= 0.75 ? 1 : 0
+                }
+            } else {
+                // The drop: the next track in full; of the old one only its echo, without bass, dies away.
+                i = Deck()
+                o.knobs = BassKnob.Knobs(lowDB: -26, highPassHz: 800, dry: 0, echoSend: 0, echoSec: echoSec)
+            }
+        }
+        return (o, i)
+    }
+}
+
+/// The automix rendered ahead into one piece of sound. AVPlayer cannot glide its speed: every change of its rate
+/// stops the sound for about a tenth of a second, so a live tempo glide stutters. Here both tracks go through
+/// Apple's time-stretch offline, with the tempo gliding as smoothly as it likes, the DJ controls and the levels of
+/// the script; the player then plays the piece in place of the two tracks. It starts on the playing track's sample
+/// and ends on the next one's (both found by correlation), with a short crossfade at each end, so the joins are not heard.
+enum MixRenderer {
+    struct Result: Sendable {
+        let url: URL
+        /// Seconds of sound.
+        let duration: Double
+        /// The playing track's time at the first sample, and the next track's time at the last one.
+        let entry: Double, exit: Double
+        /// The crossfade at each end, seconds.
+        let fade: Double
+        /// The playing track's time and the next one's (−1 until it comes in), every `hop` seconds of the piece.
+        let hop: Double
+        let outPos: [Double], inPos: [Double]
+
+        func outAt(_ t: Double) -> Double { Self.lookup(outPos, t / hop) }
+        func inAt(_ t: Double) -> Double { Self.lookup(inPos, t / hop) }
+        private static func lookup(_ a: [Double], _ x: Double) -> Double {
+            guard !a.isEmpty else { return 0 }
+            let i = min(a.count - 1, max(0, Int(x)))
+            let j = min(a.count - 1, i + 1), f = min(1, max(0, x - Double(i)))
+            if a[i] < 0 || a[j] < 0 { return a[j] }
+            return a[i] + (a[j] - a[i]) * f
+        }
+    }
+
+    static let rate = 44100.0
+
+    /// Renders the mix from `entry` on the playing track (a moment before the script's start, at its own tempo)
+    /// until the next track plays alone. Nil if anything fails: the player then mixes live, without the glide.
+    nonisolated static func render(out outURL: URL, inn inURL: URL, script s: MixScript, entry: Double, to dest: URL) async -> Result? {
+        let sr = rate, pad = 0.5, chunk = 512, fade = 0.12
+        guard let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2) else { return nil }
+        // The longest the mix can take, in its own seconds: the playing track at its slowest, then the next one alone.
+        let slowest = Double(min(1, s.outSpeed))
+        let wall = (s.end + 0.8 - entry + pad) / slowest + 2
+        guard let outSrc = await decode(outURL, from: entry - pad, to: s.end + 1.5),
+              let inSrc = await decode(inURL, from: s.nextStart, to: s.nextStart + wall * Double(max(1, s.rate * max(1, s.outSpeed))) + 2),
+              outSrc.l.count > Int(sr), inSrc.l.count > Int(sr) else { return nil }
+        guard let deckO = Deck(outSrc, fmt), let deckI = Deck(inSrc, fmt) else { return nil }
+        let latency = max(0, deckO.tp.auAudioUnit.latency)
+
+        let knobO = BassKnob(), knobI = BassKnob()
+        let dspO = EQProcessor(bass: knobO), dspI = EQProcessor(bass: knobI)
+        dspO.prepare(fmt.streamDescription.pointee); dspI.prepare(fmt.streamDescription.pointee)
+
+        var mixL = [Float](), mixR = [Float]()
+        mixL.reserveCapacity(Int(wall * sr)); mixR.reserveCapacity(Int(wall * sr))
+        var outPos = [Double](), inPos = [Double]()
+        var srcO = outSrc.start, srcI = inSrc.start
+        var inOn = false
+        var volO: Float = 1, volI: Float = 0, lastO: Float = 1
+        let maxChunks = Int(wall * sr) / chunk + 1
+        var n = 0
+        while n < maxChunks {
+            // What is heard now lags what goes in by the time-stretch's latency.
+            let heardO = srcO - latency * Double(lastO)
+            let (o, i) = s.speeds(heardO)
+            lastO = o
+            guard deckO.render(chunk, rate: o) else { return nil }
+            srcO += Double(o) * Double(chunk) / sr
+            if !inOn, srcO >= s.inAt { inOn = true }
+            var heardI = -1.0
+            if inOn {
+                guard deckI.render(chunk, rate: i) else { return nil }
+                heardI = srcI - latency * Double(i)
+                srcI += Double(i) * Double(chunk) / sr
+            }
+            let lv = s.levels(heardO)
+            knobO.set(lv.out.knobs); knobI.set(lv.inn.knobs)
+            dspO.process(deckO.buf.mutableAudioBufferList, chunk)
+            if inOn { dspI.process(deckI.buf.mutableAudioBufferList, chunk) }
+            // Levels glide across the chunk, so they never step.
+            let o0 = volO, o1 = lv.out.volume, i0 = volI, i1 = inOn ? lv.inn.volume : 0
+            volO = o1; volI = i1
+            let ol = deckO.buf.floatChannelData![0], or = deckO.buf.floatChannelData![1]
+            let il = deckI.buf.floatChannelData![0], ir = deckI.buf.floatChannelData![1]
+            for f in 0..<chunk {
+                let g = Float(f + 1) / Float(chunk)
+                let go = o0 + (o1 - o0) * g, gi = i0 + (i1 - i0) * g
+                mixL.append(ol[f] * go + (inOn ? il[f] * gi : 0))
+                mixR.append(or[f] * go + (inOn ? ir[f] * gi : 0))
+            }
+            outPos.append(heardO); inPos.append(heardI)
+            n += 1
+            // Done once the next track has played alone a little while (for the join to be found on it).
+            if heardO >= s.end + 0.8 { break }
+        }
+        guard n < maxChunks else { return nil }
+        let hop = Double(chunk) / sr
+
+        // The join on the playing track: where in the piece its sample at `entry` is.
+        let w = 8192
+        let mono = zip(mixL, mixR).map { ($0 + $1) * 0.5 }
+        let outMono = zip(outSrc.l, outSrc.r).map { ($0 + $1) * 0.5 }
+        let ref0 = Int(((entry - outSrc.start) * sr).rounded())
+        guard ref0 >= 0, ref0 + w <= outMono.count,
+              let (n0, c0) = match(mono, Array(outMono[ref0..<(ref0 + w)]), from: ref0 - 1024, to: ref0 + 12000), c0 > 0.7 else {
+            NSLog("YMUC render: no entry join"); return nil
+        }
+        // The join on the next track: which of its samples the piece ends on.
+        let last = mono.count
+        let f1 = last - w - 512
+        let inMono = zip(inSrc.l, inSrc.r).map { ($0 + $1) * 0.5 }
+        let estI = lookup(inPos, Double(f1) / Double(chunk))
+        guard f1 > n0, estI >= 0 else { return nil }
+        let e1 = Int(((estI - inSrc.start) * sr).rounded())
+        let seg = Array(mono[f1..<(f1 + w)])
+        guard let (m1, c1) = match(inMono, seg, from: e1 - 6615, to: e1 + 6615), c1 > 0.6 else {
+            NSLog("YMUC render: no exit join"); return nil
+        }
+        let exit = inSrc.start + Double(m1) / sr + Double(last - f1) / sr
+
+        // Trim to the joins, put the crossfades in, write it out.
+        let count = last - n0
+        guard count > Int(2 * sr), let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(count)) else { return nil }
+        pcm.frameLength = AVAudioFrameCount(count)
+        let fl = Int(fade * sr)
+        let pl = pcm.floatChannelData![0], pr = pcm.floatChannelData![1]
+        for k in 0..<count {
+            var g: Float = 1
+            if k < fl { g = Float(k) / Float(fl) } else if k >= count - fl { g = Float(count - 1 - k) / Float(fl) }
+            pl[k] = mixL[n0 + k] * g; pr[k] = mixR[n0 + k] * g
+        }
+        try? FileManager.default.removeItem(at: dest)
+        do {
+            let file = try AVAudioFile(forWriting: dest, settings: fmt.settings, commonFormat: .pcmFormatFloat32, interleaved: false)
+            try file.write(from: pcm)
+        } catch { NSLog("YMUC render: write failed %@", "\(error)"); return nil }
+
+        // The maps of both tracks' times, on the piece's own clock, put right by the joins.
+        let skip = Double(n0) / Double(chunk)
+        let dO = entry - lookup(outPos, skip)
+        let dI = (exit - Double(last - f1) / sr) - estI
+        var oMap = [Double](), iMap = [Double]()
+        var t = 0.0
+        while t * sr < Double(count) {
+            let x = skip + t / hop
+            oMap.append(lookup(outPos, x) + dO)
+            let v = lookup(inPos, x)
+            iMap.append(v < 0 ? -1 : v + dI)
+            t += hop
+        }
+        NSLog("YMUC render: %.1f s, entry %.3f (corr %.2f), exit %.3f (corr %.2f), latency %.0f ms", Double(count) / sr, entry, c0, exit, c1, latency * 1000)
+        return Result(url: dest, duration: Double(count) / sr, entry: entry, exit: exit, fade: fade, hop: hop, outPos: oMap, inPos: iMap)
+    }
+
+    private static func lookup(_ a: [Double], _ x: Double) -> Double {
+        guard !a.isEmpty else { return -1 }
+        let i = min(a.count - 1, max(0, Int(x))), j = min(a.count - 1, i + 1)
+        if a[i] < 0 || a[j] < 0 { return a[j] }
+        return a[i] + (a[j] - a[i]) * min(1, max(0, x - Double(i)))
+    }
+
+    /// Where in `hay` (starting between `from` and `to`) `needle` fits best, and how well (normalised correlation).
+    private static func match(_ hay: [Float], _ needle: [Float], from: Int, to: Int) -> (Int, Float)? {
+        let w = needle.count
+        let lo = max(0, from), hi = min(hay.count - w, to)
+        guard hi > lo else { return nil }
+        var nn: Float = 0
+        vDSP_svesq(needle, 1, &nn, vDSP_Length(w))
+        guard nn > 1e-6 else { return nil }
+        var best = lo, bestC: Float = -2
+        hay.withUnsafeBufferPointer { h in
+            needle.withUnsafeBufferPointer { nd in
+                for k in lo...hi {
+                    var dot: Float = 0, hh: Float = 0
+                    vDSP_dotpr(h.baseAddress! + k, 1, nd.baseAddress!, 1, &dot, vDSP_Length(w))
+                    vDSP_svesq(h.baseAddress! + k, 1, &hh, vDSP_Length(w))
+                    let c = hh > 1e-9 ? dot / sqrt(hh * nn) : -1
+                    if c > bestC { bestC = c; best = k }
+                }
+            }
+        }
+        return (best, bestC)
+    }
+
+    /// `from`…`to` seconds of a file as 44.1 kHz stereo, the channels apart, and the time of its first sample.
+    private static func decode(_ url: URL, from: Double, to: Double) async -> (l: [Float], r: [Float], start: Double)? {
+        let asset = AVURLAsset(url: url)
+        guard let track = try? await asset.loadTracks(withMediaType: .audio).first,
+              let reader = try? AVAssetReader(asset: asset) else { return nil }
+        let out = AVAssetReaderTrackOutput(track: track, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: rate, AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32, AVLinearPCMIsFloatKey: true, AVLinearPCMIsNonInterleaved: false, AVLinearPCMIsBigEndianKey: false,
+        ])
+        reader.add(out)
+        let a = max(0, from)
+        reader.timeRange = CMTimeRange(start: CMTime(seconds: a, preferredTimescale: 44100), end: CMTime(seconds: max(a + 1, to), preferredTimescale: 44100))
+        guard reader.startReading() else { return nil }
+        var l = [Float](), r = [Float]()
+        l.reserveCapacity(Int((to - a) * rate)); r.reserveCapacity(Int((to - a) * rate))
+        var start: Double?
+        while let b = out.copyNextSampleBuffer() {
+            if start == nil { let p = CMSampleBufferGetPresentationTimeStamp(b).seconds; start = p.isFinite ? p : a }
+            guard let block = CMSampleBufferGetDataBuffer(b) else { continue }
+            var length = 0
+            var pointer: UnsafeMutablePointer<CChar>?
+            guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer) == noErr, let pointer else { continue }
+            pointer.withMemoryRebound(to: Float.self, capacity: length / 4) { p in
+                var i = 0
+                while i + 1 < length / 4 { l.append(p[i]); r.append(p[i + 1]); i += 2 }
+            }
+        }
+        guard let start, reader.status != .failed else { return nil }
+        return (l, r, start)
+    }
+
+    /// One deck of the offline mix: the decoded piece, played through the time-stretch.
+    private final class Deck {
+        let engine = AVAudioEngine()
+        let player = AVAudioPlayerNode()
+        let tp = AVAudioUnitTimePitch()
+        let buf: AVAudioPCMBuffer
+
+        init?(_ src: (l: [Float], r: [Float], start: Double), _ fmt: AVAudioFormat) {
+            do {
+                try engine.enableManualRenderingMode(.offline, format: fmt, maximumFrameCount: 4096)
+                engine.attach(player); engine.attach(tp)
+                engine.connect(player, to: tp, format: fmt)
+                engine.connect(tp, to: engine.mainMixerNode, format: fmt)
+                let n = src.l.count
+                guard let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(n)),
+                      let out = AVAudioPCMBuffer(pcmFormat: engine.manualRenderingFormat, frameCapacity: 4096) else { return nil }
+                pcm.frameLength = AVAudioFrameCount(n)
+                src.l.withUnsafeBufferPointer { pcm.floatChannelData![0].update(from: $0.baseAddress!, count: n) }
+                src.r.withUnsafeBufferPointer { pcm.floatChannelData![1].update(from: $0.baseAddress!, count: n) }
+                buf = out
+                player.scheduleBuffer(pcm, at: nil)
+                try engine.start()
+                player.play()
+            } catch { NSLog("YMUC render: engine %@", "\(error)"); return nil }
+        }
+
+        func render(_ frames: Int, rate: Float) -> Bool {
+            if tp.rate != rate { tp.rate = rate }
+            guard let st = try? engine.renderOffline(AVAudioFrameCount(frames), to: buf), st == .success else { return false }
+            return Int(buf.frameLength) == frames
+        }
+
+        deinit { player.stop(); engine.stop() }
+    }
+}

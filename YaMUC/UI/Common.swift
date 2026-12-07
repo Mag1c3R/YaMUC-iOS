@@ -9,7 +9,7 @@ enum Theme {
 }
 
 enum Route: Hashable {
-    case album(String), artist(String), artistTracks(String), playlist(String, String), likes, chart, releases, base, settings, downloads, equalizer, quality(download: Bool)
+    case album(String), artist(String), artistTracks(String), playlist(String, String), likes, chart, releases, freshReleases, popularPlaylists, listening, base, settings, downloads, equalizer, quality(download: Bool)
 }
 
 private struct NavigateKey: EnvironmentKey { static let defaultValue: (Route) -> Void = { _ in } }
@@ -25,15 +25,25 @@ extension EnvironmentValues {
 enum Load<T> { case loading, failed(String), ready(T) }
 
 /// Runs load whenever key changes and shows a spinner, an error with «Повторить», or the content.
+/// What screens loaded, by a [Loader]'s cache name and key, for this run of the app.
+/// Read and written only from views, on the main thread.
+enum LoadCache { nonisolated(unsafe) static var values: [String: Any] = [:] }
+
+/// Loads for [key] and shows the result. With [cache], what was loaded before shows at once (no spinner when
+/// coming back to a tab) and is refreshed quietly behind it; an error then keeps what is shown.
 struct Loader<T, Content: View>: View {
     let key: AnyHashable
+    let cacheKey: String?
     let load: () async throws -> T
     @ViewBuilder let content: (T) -> Content
-    @State private var state: Load<T> = .loading
+    @State private var state: Load<T>
     @State private var attempt = 0
 
-    init(_ key: AnyHashable, load: @escaping () async throws -> T, @ViewBuilder content: @escaping (T) -> Content) {
+    init(_ key: AnyHashable, cache: String? = nil, load: @escaping () async throws -> T, @ViewBuilder content: @escaping (T) -> Content) {
         self.key = key; self.load = load; self.content = content
+        let ck = cache.map { "\($0)|\(key)" }
+        cacheKey = ck
+        _state = State(initialValue: ck.flatMap { LoadCache.values[$0] as? T }.map { .ready($0) } ?? .loading)
     }
 
     var body: some View {
@@ -45,9 +55,19 @@ struct Loader<T, Content: View>: View {
             }
         }
         .task(id: Pair(key, attempt)) {
-            state = .loading
-            do { let v = try await load(); if !Task.isCancelled { state = .ready(v) } }
-            catch { if !Task.isCancelled { state = .failed(error.localizedDescription) } }
+            var shown = false
+            if case .ready = state { shown = true }
+            // A new key: what is cached for it, if anything, else a spinner.
+            if let ck = cacheKey, let cached = LoadCache.values[ck] as? T { state = .ready(cached); shown = true }
+            else if !shown || cacheKey == nil { state = .loading; shown = false }
+            do {
+                let v = try await load()
+                if Task.isCancelled { return }
+                if let ck = cacheKey { LoadCache.values[ck] = v }
+                state = .ready(v)
+            } catch {
+                if !Task.isCancelled && !shown { state = .failed(error.localizedDescription) }
+            }
         }
     }
 
@@ -204,6 +224,13 @@ struct TrackRow: View {
     }
 }
 
+extension Track {
+    /// The track on Yandex Music's site.
+    var shareURL: URL {
+        URL(string: albumId.map { "https://music.yandex.ru/album/\($0)/track/\(id)" } ?? "https://music.yandex.ru/track/\(id)")!
+    }
+}
+
 struct TrackMenu: View {
     @Environment(AppModel.self) private var app
     @Environment(\.navigate) private var navigate
@@ -228,6 +255,9 @@ struct TrackMenu: View {
         }
         if app.account != nil {
             Button { app.setLiked(track, !liked) } label: { Label(liked ? "Убрать из «Мне нравится»" : "Мне нравится", systemImage: liked ? "heart.slash" : "heart") }
+        }
+        ShareLink(item: track.shareURL, subject: Text("\(track.artistLine) — \(track.fullTitle)"), message: Text("\(track.artistLine) — \(track.fullTitle)")) {
+            Label("Поделиться", systemImage: "square.and.arrow.up")
         }
         if let a = track.albumId { Button { navigate(.album(a)) } label: { Label("К альбому", systemImage: "square.stack") } }
         ForEach(track.artists.filter { isID($0.id) }, id: \.id) { a in

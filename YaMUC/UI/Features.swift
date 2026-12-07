@@ -28,6 +28,18 @@ struct DownloadsScreen: View {
                 .scrollContentBackground(.hidden)
             }
         }
+        .safeAreaInset(edge: .top, spacing: 0) {
+            if !app.connectivity.online {
+                Label("Нет интернета — играют скачанные треки", systemImage: "icloud.slash")
+                    .font(.subheadline).foregroundStyle(.white).symbolRenderingMode(.multicolor)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.vertical, 9)
+                    .background(Color(red: 0.16, green: 0.14, blue: 0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .padding(.horizontal, 16).padding(.vertical, 6)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.easeInOut, value: app.connectivity.online)
         .background(Theme.background)
         .navigationTitle("Скачанные").navigationBarTitleDisplayMode(.inline)
     }
@@ -262,6 +274,8 @@ struct WaveScreen: View {
                                             .contentTransition(.symbolEffect(.replace))
                                     }
                                 }
+                                // A little pulse on each beat of the track, instead of rings.
+                                .beatPulse(0.035, on: playing)
                             }
                             .buttonStyle(PressStyle(scale: 0.9))
                             .accessibilityLabel(playing ? "Пауза" : "Слушать волну")
@@ -320,24 +334,10 @@ struct WaveScreen: View {
     }
 
     private func group(_ title: String, _ options: [(String, String)], _ selected: String, _ pick: @escaping (String) -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        VStack(alignment: .leading, spacing: 4) {
             Text(title).font(.footnote.bold()).foregroundStyle(Theme.accent)
-            // One line that scrolls sideways, edge to edge, so no chip drops onto a line of its own.
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(options, id: \.0) { id, name in
-                        Button { pick(id); changed() } label: {
-                            Text(name).font(.subheadline.weight(.medium)).padding(.horizontal, 14).padding(.vertical, 8)
-                                .background(selected == id ? Theme.accent : Theme.card, in: Capsule())
-                                .foregroundStyle(selected == id ? .black : .white)
-                        }
-                        .buttonStyle(PressStyle(scale: 0.93))
-                    }
-                }
-                .padding(.horizontal, 16)
-                .animation(.spring(response: 0.3), value: selected)
-            }
-            .padding(.horizontal, -16)
+            OptionCarousel(options: options, selected: selected) { pick($0); changed() }
+                .padding(.horizontal, -16)
         }
     }
 
@@ -348,6 +348,73 @@ struct WaveScreen: View {
         restart = Task { @MainActor in
             try? await Task.sleep(nanoseconds: 900_000_000)
             if !Task.isCancelled { app.wave.play() }
+        }
+    }
+}
+
+/// One wave setting as a carousel: the chosen option is a big yellow capsule in the middle with a soft glow, its
+/// neighbours peek in at the sides. A swipe (or a tap on a neighbour) moves to an option and chooses it once the
+/// row stops; dots below say which of how many.
+private struct OptionCarousel: View {
+    let options: [(String, String)]
+    let selected: String
+    let pick: (String) -> Void
+    @State private var position: String?
+    @State private var settle: Task<Void, Never>?
+    private let page: CGFloat = 176
+
+    var body: some View {
+        VStack(spacing: 8) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 10) {
+                    ForEach(options, id: \.0) { id, name in
+                        Button { withAnimation(.snappy) { position = id } } label: {
+                            ZStack {
+                                Capsule().fill(Color(white: 0.11)).overlay(Capsule().strokeBorder(.white.opacity(0.06)))
+                                Text(name).font(.system(size: 17, weight: .medium)).foregroundStyle(.white.opacity(0.45))
+                                // The chosen look fades in as the option reaches the middle.
+                                ZStack {
+                                    Capsule().fill(Theme.accent).shadow(color: Theme.accent.opacity(0.55), radius: 16)
+                                    Text(name).font(.system(size: 18, weight: .bold)).foregroundStyle(.black)
+                                }
+                                .scrollTransition(.interactive, axis: .horizontal) { c, phase in c.opacity(1 - min(1, abs(phase.value) * 1.4)) }
+                            }
+                            .lineLimit(1)
+                            .frame(width: page, height: 54)
+                        }
+                        .buttonStyle(.plain)
+                        .scrollTransition(.interactive, axis: .horizontal) { c, phase in c.scaleEffect(1 - 0.16 * min(1, abs(phase.value))) }
+                        .accessibilityLabel(name)
+                        .accessibilityAddTraits(id == selected ? [.isButton, .isSelected] : .isButton)
+                    }
+                }
+                .scrollTargetLayout()
+            }
+            .scrollTargetBehavior(.viewAligned)
+            .scrollPosition(id: $position, anchor: .center)
+            .contentMargins(.horizontal, (UIScreen.main.bounds.width - page) / 2, for: .scrollContent)
+            .scrollClipDisabled()
+            .frame(height: 70)
+            .sensoryFeedback(.selection, trigger: position)
+            HStack(spacing: 8) {
+                ForEach(options, id: \.0) { id, _ in
+                    Circle().fill(id == (position ?? selected) ? Theme.accent : .white.opacity(0.18)).frame(width: 7, height: 7)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .animation(.easeInOut(duration: 0.2), value: position)
+        }
+        .onAppear { if position == nil { position = selected } }
+        // The settings came from Yandex (or changed elsewhere): the row follows.
+        .onChange(of: selected) { _, new in if settle == nil && position != new { withAnimation(.snappy) { position = new } } }
+        .onChange(of: position) { _, new in
+            guard let new, new != selected else { return }
+            settle?.cancel()
+            settle = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                if !Task.isCancelled { pick(new) }
+                settle = nil
+            }
         }
     }
 }

@@ -11,6 +11,7 @@ final class AppModel {
     let store = AudioStore()
     let equalizer = Equalizer()
     let wave = Wave()
+    let connectivity = Connectivity()
     let updates = Updates()
     @ObservationIgnored private(set) var player: Player!
 
@@ -121,6 +122,33 @@ final class AppModel {
     // MARK: Home
     @ObservationIgnored private var likedCache: (key: String, tracks: [Track])?
     @ObservationIgnored private var releasesCache: (key: String, albums: [Album])?
+    @ObservationIgnored private var landing: (fresh: [Album]?, playlists: [Playlist]?, chart: [Track]?, listening: [Album]?) = (nil, nil, nil, nil)
+
+    /// «Новые релизы»: what Yandex shows as out this week.
+    func freshReleases() async throws -> [Album] {
+        if let v = landing.fresh { return v }
+        let v = try await api.newReleases(); landing.fresh = v; return v
+    }
+
+    /// «Популярные плейлисты» by Yandex's editors.
+    func popularPlaylists() async throws -> [Playlist] {
+        if let v = landing.playlists { return v }
+        let v = try await api.popularPlaylists(); landing.playlists = v; return v
+    }
+
+    /// «Чарт».
+    func chart() async throws -> [Track] {
+        if let v = landing.chart { return v }
+        let v = restore.fixAll(try await api.chart()); landing.chart = v; return v
+    }
+
+    /// «Все слушают»: the albums the chart's tracks come from, the hottest first.
+    func listening() async throws -> [Album] {
+        if let v = landing.listening { return v }
+        var seen = Set<String>()
+        let ids = try await chart().compactMap(\.albumId).filter { seen.insert($0).inserted }.prefix(30)
+        let v = try await api.albums(Array(ids)); landing.listening = v; return v
+    }
 
     /// Yandex's likes and the local ones (tracks gone from Yandex), newest like first.
     func likedTracks() async throws -> [Track] {

@@ -152,7 +152,9 @@ struct PlayerLayer: View {
                     CoverView(uri: t.coverUri, size: 360, radius: 0)
                         .scaleEffect(r.width / 360)
                         .frame(width: r.width, height: r.height)
-                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                        // The mini player's own corner when landing (7 on the thin bar, 14 on the card), else a 28pt
+                        // cover with a 14pt corner reads as a circle until the mini player's cover takes over.
+                        .clipShape(RoundedRectangle(cornerRadius: open ? 14 : (miniCover.width >= 40 ? 14 : 7), style: .continuous))
                         .shadow(color: .black.opacity(open ? 0.6 : 0), radius: 24, y: 12)
                         .offset(x: r.minX, y: r.minY)
                         .allowsHitTesting(false)
@@ -182,7 +184,19 @@ struct FullPlayer: View {
 
     var body: some View {
         let p: Player = app.player
-        if let t = p.current {
+        // A crossfade is shown like any change of track: only an automix has its own picture.
+        let mix = p.mix?.kind == .automix ? p.mix : nil
+        let mixing = mix?.phase == .mixing
+        // From the swap on, the screen shows the next track: its cover, title and place in it.
+        let nextShown = mixing && mix?.swapped == true ? mix : nil
+        // «Далее» shows up only for an automix, 20 seconds before it starts, and goes away once the mix is over.
+        let upNext = mix.flatMap { m in
+            m.kind == .automix && (m.phase == .mixing || (m.phase == .ready && m.start - p.position <= 20)) ? m : nil
+        }
+        if let playingTrack = p.current {
+            let t = nextShown?.next ?? playingTrack
+            let position = nextShown?.nextPosition ?? p.position
+            let duration = nextShown.map { $0.nextDuration > 0 ? $0.nextDuration : Double($0.next.durationMs) / 1000 } ?? p.duration
             VStack(spacing: 0) {
                 HStack {
                     Button { close() } label: { Image(systemName: "chevron.down").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
@@ -204,14 +218,15 @@ struct FullPlayer: View {
                             .shadow(color: .black.opacity(0.6), radius: 24, y: 12)
                             .scaleEffect(p.playing ? 1 : 0.88)
                             .animation(.spring(response: 0.5, dampingFraction: 0.65), value: p.playing)
+                            .beatPulse(0.01)
                             .id(t.id)
-                            .transition(.asymmetric(insertion: .move(edge: p.direction > 0 ? .trailing : .leading).combined(with: .opacity), removal: .opacity))
+                            .transition(nextShown != nil ? .opacity : .asymmetric(insertion: .move(edge: p.direction > 0 ? .trailing : .leading).combined(with: .opacity), removal: .opacity))
                     case .lyrics: LyricsView(track: t).padding(.horizontal, 20)
                     case .queue: QueueView()
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .animation(.spring(response: 0.4, dampingFraction: 0.85), value: t.id)
+                .animation(nextShown != nil ? .easeInOut(duration: 0.9) : .spring(response: 0.4, dampingFraction: 0.85), value: t.id)
 
                 HStack(alignment: .center) {
                     VStack(alignment: .leading, spacing: 4) {
@@ -233,16 +248,29 @@ struct FullPlayer: View {
                     }
                 }
                 .padding(.horizontal, 24).padding(.top, 12)
+                .id(t.id)
+                .transition(.opacity)
+                .animation(.easeInOut(duration: 0.6), value: t.id)
 
                 VStack(spacing: 2) {
-                    Slider(value: Binding(get: { scrubbing ?? p.position }, set: { scrubbing = $0 }), in: 0...max(1, p.duration)) { editing in
-                        if !editing, let s = scrubbing { p.seek(s); scrubbing = nil }
+                    // While the tracks are being mixed the bar is tinted from yellow to red (not before): on the old
+                    // track from where the mix starts to its very end, on the new one from its start to where the mix ends.
+                    let zone: ClosedRange<Double>? = {
+                        guard let m = mix, m.phase == .mixing, duration > 0 else { return nil }
+                        let a = nextShown != nil ? 0 : min(1, max(0, m.start / duration))
+                        let b = nextShown != nil ? min(1, max(0, m.nextEnd / duration)) : 1
+                        return a < b ? a...b : nil
+                    }()
+                    SeekBar(value: duration > 0 ? (scrubbing ?? position) / duration : 0, zone: zone) { f in
+                        if !mixing { scrubbing = f * duration }
+                    } onDone: {
+                        if let s = scrubbing { p.seek(s) }
+                        scrubbing = nil
                     }
-                    .tint(Theme.accent)
                     HStack {
-                        Text(formatDuration(Int64((scrubbing ?? p.position) * 1000))).font(.caption.monospacedDigit())
+                        Text(formatDuration(Int64((scrubbing ?? position) * 1000))).font(.caption.monospacedDigit())
                         Spacer()
-                        Text(formatDuration(Int64(p.duration * 1000))).font(.caption.monospacedDigit())
+                        Text(formatDuration(Int64(duration * 1000))).font(.caption.monospacedDigit())
                     }
                     .foregroundStyle(Theme.muted)
                 }
@@ -255,9 +283,17 @@ struct FullPlayer: View {
                     Spacer()
                     Button { p.toggle() } label: {
                         ZStack {
-                            Circle().fill(Theme.accent).frame(width: 72, height: 72)
-                            if p.buffering && !p.playing { ProgressView().tint(.black) }
-                            else { Image(systemName: p.playing ? "pause.fill" : "play.fill").font(.system(size: 30)).foregroundStyle(.black).contentTransition(.symbolEffect(.replace)) }
+                            MixRing(progress: mixing ? mix?.progress : nil)
+                            // The button pulses a little on each beat, together with the cover.
+                            ZStack {
+                                Circle().fill(Theme.accent).frame(width: 72, height: 72)
+                                if p.buffering && !p.playing { ProgressView().tint(.black) }
+                                else { Image(systemName: p.playing ? "pause.fill" : "play.fill").font(.system(size: 30)).foregroundStyle(.black).contentTransition(.symbolEffect(.replace)) }
+                            }
+                            // While tracks are being mixed the button steps back, and the ring runs around it.
+                            .scaleEffect(mixing ? 0.8 : 1)
+                            .animation(.spring(response: 0.5, dampingFraction: 0.75), value: mixing)
+                            .beatPulse(0.03)
                         }
                     }
                     .buttonStyle(PressStyle(scale: 0.9))
@@ -271,14 +307,28 @@ struct FullPlayer: View {
                 .font(.title3).foregroundStyle(.white)
                 .padding(.horizontal, 32).padding(.vertical, 14)
 
-                HStack(spacing: 10) {
+                // The buttons sit at the bottom; when «Далее» comes up under them it lifts them, and they drop back
+                // after the mix. The space is kept for it, so nothing above moves.
+                let pills = HStack(spacing: 10) {
                     Pill(icon: "quote.bubble", label: "Текст", active: pane == .lyrics) { withAnimation(.spring(response: 0.4)) { pane = pane == .lyrics ? .cover : .lyrics } }
                     Pill(icon: "list.bullet", label: "Очередь", active: pane == .queue) { withAnimation(.spring(response: 0.4)) { pane = pane == .queue ? .cover : .queue } }
                     DownloadPill(track: t)
                 }
                 .padding(.horizontal, 20).padding(.bottom, 6)
+                ZStack(alignment: .bottom) {
+                    VStack(spacing: 0) { pills.hidden(); Color.clear.frame(height: 66) }.allowsHitTesting(false)
+                    VStack(spacing: 0) {
+                        pills
+                        if let upNext {
+                            UpNextCard(mix: upNext, position: p.position) { withAnimation(.spring(response: 0.4)) { pane = .queue } }
+                                .padding(.horizontal, 20).padding(.top, 4).padding(.bottom, 6)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                }
             }
             .padding(.top, insets.top).padding(.bottom, insets.bottom)
+            .animation(.spring(response: 0.5, dampingFraction: 0.85), value: upNext == nil)
             .foregroundStyle(.white)
             .background {
                 ZStack {
@@ -319,18 +369,17 @@ private struct Pill<Icon: View>: View {
     @ViewBuilder let icon: () -> Icon
 
     var body: some View {
+        // Just the icon, as asked: no caption, no plate. Turned on, it is yellow.
         Button(action: onTap) {
-            VStack(spacing: 5) {
-                icon().font(.system(size: 20, weight: .semibold)).frame(height: 24)
-                Text(label).font(.footnote.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
-            }
-            .frame(maxWidth: .infinity).padding(.vertical, 12)
-            .background(active ? Theme.accent : Color.white.opacity(0.1), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-            .foregroundStyle(active ? .black : .white)
-            .opacity(disabled ? 0.4 : 1)
+            icon().font(.system(size: 22, weight: .semibold)).frame(height: 26)
+                .frame(maxWidth: .infinity).frame(height: 44)
+                .foregroundStyle(active ? Theme.accent : .white)
+                .contentShape(Rectangle())
+                .opacity(disabled ? 0.4 : 1)
         }
-        .buttonStyle(PressStyle(scale: 0.94))
+        .buttonStyle(PressStyle(scale: 0.88))
         .disabled(disabled)
+        .accessibilityLabel(label)
     }
 }
 
@@ -495,4 +544,135 @@ private struct QueueRow: View {
             }
         }
     }
+}
+
+private let mixPink = Color(red: 1, green: 0.37, blue: 0.64)
+private let mixRed = Color(red: 1, green: 0.23, blue: 0.23)
+
+/// The player's seek bar, drawn by hand: thin, grows under the finger, the part mixed with the neighbour tinted.
+private struct SeekBar: View {
+    let value: Double
+    var zone: ClosedRange<Double>?
+    let onScrub: (Double) -> Void
+    let onDone: () -> Void
+    @State private var touching = false
+
+    var body: some View {
+        GeometryReader { g in
+            let pad = 9.0, w = g.size.width - 2 * pad
+            let line = touching ? 8.0 : 4.0, thumb = touching ? 18.0 : 12.0
+            let x = pad + w * min(1, max(0, value))
+            ZStack(alignment: .leading) {
+                Capsule().fill(.white.opacity(0.18)).frame(width: w, height: line).offset(x: pad)
+                if let zone {
+                    let z0 = pad + w * zone.lowerBound, z1 = pad + w * zone.upperBound
+                    Capsule().fill(LinearGradient(colors: [Theme.accent, mixRed], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: z1 - z0, height: line).offset(x: z0).opacity(0.45)
+                }
+                Capsule().fill(Theme.accent).frame(width: max(line, x - pad), height: line).offset(x: pad)
+                if let zone, x > pad + w * zone.lowerBound {
+                    let z0 = pad + w * zone.lowerBound, z1 = pad + w * zone.upperBound
+                    Capsule().fill(LinearGradient(colors: [Theme.accent, mixRed], startPoint: .leading, endPoint: .trailing))
+                        .frame(width: z1 - z0, height: line)
+                        .mask(alignment: .leading) { Rectangle().frame(width: min(x, z1) - z0) }
+                        .offset(x: z0)
+                }
+                Circle().fill(.white).frame(width: thumb, height: thumb).shadow(color: .black.opacity(0.3), radius: 1, y: 1)
+                    .offset(x: x - thumb / 2)
+            }
+            .frame(maxHeight: .infinity)
+            .animation(.easeInOut(duration: 0.6), value: zone == nil)
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 0)
+                .onChanged { v in touching = true; onScrub(min(1, max(0, (v.location.x - pad) / w))) }
+                .onEnded { _ in touching = false; onDone() })
+            .animation(.easeOut(duration: 0.15), value: touching)
+        }
+        .frame(height: 32)
+        .accessibilityElement()
+        .accessibilityLabel("Перемотка")
+        .accessibilityValue("\(Int(value * 100)) %")
+    }
+}
+
+/// While tracks are being mixed a yellow-to-pink ring fills around the play button.
+private struct MixRing: View {
+    let progress: Double?
+    var body: some View {
+        ZStack {
+            Circle().stroke(.white.opacity(0.14), lineWidth: 3)
+            Circle().trim(from: 0, to: progress ?? 0)
+                .stroke(AngularGradient(colors: [Theme.accent, mixPink, mixRed, Theme.accent], center: .center), style: StrokeStyle(lineWidth: 3, lineCap: .round))
+                .rotationEffect(.degrees(-90))
+            // A white dot leads the ring.
+            Circle().fill(.white).frame(width: 7, height: 7)
+                .frame(width: 86, height: 86, alignment: .top).offset(y: -2)
+                .rotationEffect(.degrees(360 * (progress ?? 0)))
+        }
+        .frame(width: 86, height: 86)
+        .opacity(progress == nil ? 0 : 1)
+        .animation(.easeInOut(duration: 0.4), value: progress == nil)
+    }
+}
+
+/// «Далее»: what plays next and how the transition into it is going.
+private struct UpNextCard: View {
+    let mix: Mix
+    let position: Double
+    let onTap: () -> Void
+
+    var body: some View {
+        let status: String = switch mix.phase {
+        case .preparing: "Далее · YaMUC готовит переход"
+        case .ready:
+            {
+                let left = Int(ceil(max(0, mix.start - position)))
+                return "Далее · переход через \(left / 60):\(String(format: "%02d", left % 60))"
+            }()
+        case .mixing: "\(mix.ramping ? "Сводим темп" : "Смешиваем") · \(mix.label.isEmpty ? "Бас-свап эквалайзером" : mix.label)"
+        }
+        Button(action: onTap) {
+            HStack(spacing: 10) {
+                CoverView(uri: mix.next.coverUri, size: 40, radius: 8)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(status).font(.caption).foregroundStyle(.white.opacity(0.6)).lineLimit(1).monospacedDigit()
+                        .contentTransition(.opacity)
+                    Text(mix.next.fullTitle).font(.subheadline.weight(.semibold)).lineLimit(1)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: "waveform").foregroundStyle(mix.phase == .mixing ? mixPink : .white.opacity(0.5))
+            }
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(alignment: .bottomLeading) {
+                if mix.phase == .mixing {
+                    GeometryReader { g in
+                        LinearGradient(colors: [Theme.accent, mixPink], startPoint: .leading, endPoint: .trailing)
+                            .frame(width: g.size.width).frame(height: 2)
+                            .mask(alignment: .leading) { Rectangle().frame(width: g.size.width * mix.progress) }
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                    }
+                }
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .buttonStyle(PressStyle(scale: 0.97))
+        .foregroundStyle(.white)
+    }
+}
+
+/// Pulses a view a little on each beat of the playing track (`Player.beat()`), while `on`.
+private struct BeatPulse: ViewModifier {
+    @Environment(AppModel.self) private var app
+    let amount: CGFloat
+    let on: Bool
+    func body(content: Content) -> some View {
+        TimelineView(.animation(paused: !(on && app.player.playing))) { _ in
+            content.scaleEffect(1 + amount * CGFloat(on ? app.player.beat() : 0))
+        }
+    }
+}
+
+extension View {
+    func beatPulse(_ amount: CGFloat, on: Bool = true) -> some View { modifier(BeatPulse(amount: amount, on: on)) }
 }

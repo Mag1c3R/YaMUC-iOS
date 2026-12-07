@@ -42,6 +42,12 @@ struct SettingsScreen: View {
                 NavigationLink(value: Route.quality(download: false)) { LabeledContent("При прослушивании", value: model.quality.title) }
                 NavigationLink(value: Route.quality(download: true)) { LabeledContent("При скачивании", value: model.downloadQuality.title) }
                 NavigationLink(value: Route.equalizer) { Text2(title: "Эквалайзер", subtitle: app.equalizer.title) }
+                Picker(selection: Binding(get: { app.player.transition }, set: { app.player.transition = $0 })) {
+                    ForEach(Transition.allCases) { t in Text2(title: t.title, subtitle: t.subtitle).tag(t) }
+                } label: {
+                    Text2(title: "Переход между треками", subtitle: app.player.transition.title)
+                }
+                .pickerStyle(.navigationLink)
             } header: { Text("Звук") } footer: {
                 Text("Полные треки Яндекса — с Плюсом. Восстановленные треки играют в качестве из базы.")
             }

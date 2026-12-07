@@ -15,6 +15,8 @@ struct StreamURL { let url: URL; let preview: Bool }
 final class Api {
     static let base = "https://api.music.yandex.net/"
     private static let client = "YandexMusicAndroid/24023621"
+    /// A random id for this run of the app, sent only while signed out.
+    private static let device = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     private static let salt = "XGRlBW9FXlekgbPrRHuSiA"
     /// Key the Yandex Music apps sign lyrics requests with.
     private static let lyricsKey = "p93jhgh689SBReK6ghtw62"
@@ -34,6 +36,8 @@ final class Api {
         var r = URLRequest(url: URL(string: path.hasPrefix("https://") ? path : Api.base + path)!)
         r.setValue(Api.client, forHTTPHeaderField: "X-Yandex-Music-Client")
         if let t = token() { r.setValue("OAuth \(t)", forHTTPHeaderField: "Authorization") }
+        // Without an account Yandex wants to know the device for its landing lists (new releases, playlists).
+        else { r.setValue("os=iOS; os_version=17; manufacturer=Apple; model=iPhone; clid=0; device_id=\(Api.device); uuid=\(Api.device)", forHTTPHeaderField: "X-Yandex-Music-Device") }
         return r
     }
 
@@ -116,6 +120,31 @@ final class Api {
         }
         let byId = Dictionary(out.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         return ids.compactMap { byId[$0] }
+    }
+
+    /// Yandex's «Новые релизы»: albums and singles out this week.
+    func newReleases(limit: Int = 40) async throws -> [Album] {
+        let ids = (try await get("landing3/new-releases").obj("result")?["newReleases"] as? [Any]) ?? []
+        return try await albums(ids.prefix(limit).map { "\($0)" })
+    }
+
+    /// Albums by id, in the order asked.
+    func albums(_ ids: [String]) async throws -> [Album] {
+        if ids.isEmpty { return [] }
+        let list = ((try await post("albums", form: ["album-ids": ids.joined(separator: ",")])["result"] as? [Any]) ?? [])
+            .compactMap { ($0 as? JSON).flatMap(Api.parseAlbum) }
+        let byId = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        var seen = Set<String>()
+        return ids.filter { seen.insert($0).inserted }.compactMap { byId[$0] }
+    }
+
+    /// Yandex's «Популярные плейлисты», made by its editors.
+    func popularPlaylists(limit: Int = 30) async throws -> [Playlist] {
+        let refs = (try await get("landing3/new-playlists").obj("result")?.objects("newPlaylists") ?? [])
+            .prefix(limit).map { "\($0["uid"] ?? ""):\($0["kind"] ?? "")" }
+        if refs.isEmpty { return [] }
+        return ((try await post("playlists/list", form: ["playlistIds": refs.joined(separator: ",")])["result"] as? [Any]) ?? [])
+            .compactMap { ($0 as? JSON).flatMap(Api.parsePlaylist) }
     }
 
     func chart() async throws -> [Track] {

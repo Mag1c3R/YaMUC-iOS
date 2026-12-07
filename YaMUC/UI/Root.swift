@@ -23,6 +23,7 @@ private let searchTab = 3
 
 struct RootView: View {
     @Environment(AppModel.self) private var app
+    @Environment(\.scenePhase) private var scenePhase
     @State private var tab = 1
     @State private var paths: [[Route]] = [[], [], [], []]
     @State private var loginOpen = false
@@ -56,6 +57,12 @@ struct RootView: View {
         .animation(.spring(response: 0.35), value: app.toast)
         .animation(.spring(response: 0.4), value: app.updates.available)
         .task { _ = await app.updates.check() }
+        // Without internet the app opens the downloaded tracks, which play offline: at start, and when it comes
+        // back to the front still offline while on a tab that needs the network. Coming back online moves nothing.
+        .task { if !(await app.connectivity.check()) { openDownloads() } }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active && !app.connectivity.online && tab != 2 && paths[tab].isEmpty { openDownloads() }
+        }
         .background(Theme.background.ignoresSafeArea())
         .background(ServiceHostView(host: app.restore.host).frame(width: 1, height: 1).allowsHitTesting(false))
         .environment(\.openLogin) { loginOpen = true }
@@ -97,6 +104,11 @@ struct RootView: View {
                 }
         }
         .environment(\.navigate) { paths[i].append($0) }
+    }
+
+    private func openDownloads() {
+        tab = 2
+        if paths[2].last != .downloads { paths[2] = [.downloads] }
     }
 
     private func select(_ i: Int) {

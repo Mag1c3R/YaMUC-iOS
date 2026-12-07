@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct RouteView: View {
+    @Environment(AppModel.self) private var app
     let route: Route
     var body: some View {
         switch route {
@@ -11,6 +12,9 @@ struct RouteView: View {
         case .likes: LikesScreen()
         case .chart: ChartScreen()
         case .releases: ReleasesScreen()
+        case .freshReleases: AlbumGridScreen(title: "Новые релизы", empty: "Новых релизов нет", cache: "fresh", key: "fresh", load: { try await app.freshReleases() })
+        case .listening: AlbumGridScreen(title: "Все слушают", empty: "Список пуст", withDate: false, cache: "listening", key: "listening", load: { try await app.listening() })
+        case .popularPlaylists: PopularPlaylistsScreen()
         case .base: BaseScreen()
         case .settings: SettingsScreen()
         case .downloads: DownloadsScreen()
@@ -49,7 +53,7 @@ struct HomeScreen: View {
                 if app.account == nil && app.localLikes.isEmpty { LoginCard().padding(.top, 12) }
                 else {
                     ShelfTitle(text: "Мне нравится") { navigate(.likes) }
-                    Loader("likes:\(app.account?.uid ?? ""):\(app.likes.count)", load: { try await app.likedTracks() }) { likes in
+                    Loader("likes:\(app.account?.uid ?? ""):\(app.likes.count)", cache: "home", load: { try await app.likedTracks() }) { likes in
                         if likes.isEmpty { ShelfNote(text: "Отмечайте треки сердечком — они появятся здесь") }
                         else { TrackShelf(tracks: Array(likes.prefix(20))) { app.player.play(likes, $0) } }
                     }
@@ -57,15 +61,30 @@ struct HomeScreen: View {
                 }
                 if app.account != nil {
                     ShelfTitle(text: "Новинки ваших артистов") { navigate(.releases) }
-                    Loader("releases:\(app.account?.uid ?? ""):\(app.likes.count)", load: { try await app.newReleases() }) { albums in
+                    Loader("releases:\(app.account?.uid ?? ""):\(app.likes.count)", cache: "home", load: { try await app.newReleases() }) { albums in
                         if albums.isEmpty { ShelfNote(text: "За полгода у ваших артистов ничего не вышло") }
                         else { AlbumShelf(albums: Array(albums.prefix(12))) }
                     }
                     .frame(minHeight: 120)
                 }
                 ShelfTitle(text: "Чарт") { navigate(.chart) }
-                Loader("chart", load: { app.restore.fixAll(try await app.api.chart()) }) { chart in
+                Loader("chart", cache: "home", load: { try await app.chart() }) { chart in
                     TrackShelf(tracks: Array(chart.prefix(20)), numbered: true) { app.player.play(chart, $0) }
+                }
+                .frame(minHeight: 120)
+                ShelfTitle(text: "Новые релизы") { navigate(.freshReleases) }
+                Loader("fresh", cache: "home", load: { try await app.freshReleases() }) { albums in
+                    AlbumShelf(albums: Array(albums.prefix(12)))
+                }
+                .frame(minHeight: 120)
+                ShelfTitle(text: "Популярные плейлисты") { navigate(.popularPlaylists) }
+                Loader("playlists", cache: "home", load: { try await app.popularPlaylists() }) { list in
+                    PlaylistShelf(playlists: Array(list.prefix(12)))
+                }
+                .frame(minHeight: 120)
+                ShelfTitle(text: "Все слушают") { navigate(.listening) }
+                Loader("listening", cache: "home", load: { try await app.listening() }) { albums in
+                    AlbumShelf(albums: Array(albums.prefix(12)), withDate: false)
                 }
                 .frame(minHeight: 120)
             }
@@ -173,10 +192,29 @@ private struct ShelfRow: View {
 private struct AlbumShelf: View {
     @Environment(\.navigate) private var navigate
     let albums: [Album]
+    var withDate = true
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             LazyHStack(alignment: .top, spacing: 12) {
-                ForEach(albums) { a in Tile(title: a.title, subtitle: releaseLine(a), cover: a.coverUri, size: 160) { navigate(.album(a.id)) } }
+                ForEach(albums) { a in
+                    Tile(title: a.title, subtitle: withDate ? releaseLine(a) : a.artistLine, cover: a.coverUri, size: 160) { navigate(.album(a.id)) }
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollTargetBehavior(.viewAligned)
+        .contentMargins(.horizontal, 16, for: .scrollContent)
+    }
+}
+
+/// Big playlist covers in a row.
+private struct PlaylistShelf: View {
+    @Environment(\.navigate) private var navigate
+    let playlists: [Playlist]
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 12) {
+                ForEach(playlists) { p in Tile(title: p.title, subtitle: nil, cover: p.coverUri, size: 160) { navigate(.playlist(p.uid, p.kind)) } }
             }
             .scrollTargetLayout()
         }
@@ -193,29 +231,72 @@ func releaseLine(_ a: Album) -> String {
 /// Everything new from the artists the listener likes.
 struct ReleasesScreen: View {
     @Environment(AppModel.self) private var app
-    @Environment(\.navigate) private var navigate
     var body: some View {
-        Loader("releases:\(app.likes.count)", load: { try await app.newReleases() }) { albums in
-            if albums.isEmpty { MessageView(icon: "sparkles", text: "За полгода у ваших артистов ничего не вышло") }
+        AlbumGridScreen(title: "Новинки ваших артистов", empty: "За полгода у ваших артистов ничего не вышло",
+                        cache: "releases", key: "releases:\(app.account?.uid ?? ""):\(app.likes.count)", load: { try await app.newReleases() })
+    }
+}
+
+/// Albums two to a row, with a title and a line under each.
+struct AlbumGridScreen: View {
+    @Environment(\.navigate) private var navigate
+    let title: String
+    let empty: String
+    var withDate = true
+    let cache: String
+    let key: String
+    let load: () async throws -> [Album]
+    var body: some View {
+        Loader(key, cache: cache, load: load) { albums in
+            if albums.isEmpty { MessageView(icon: "sparkles", text: empty) }
             else {
                 ScrollView {
-                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12, alignment: .top), GridItem(.flexible(), spacing: 12, alignment: .top)], spacing: 18) {
+                    LazyVGrid(columns: gridColumns, spacing: 18) {
                         ForEach(albums) { a in
-                            Button { navigate(.album(a.id)) } label: {
-                                VStack(alignment: .leading, spacing: 6) {
-                                    CachedCover(uri: a.coverUri)
-                                    Text(a.title).font(.subheadline.weight(.medium)).lineLimit(1).foregroundStyle(.white)
-                                    Text(releaseLine(a)).font(.caption).lineLimit(1).foregroundStyle(Theme.muted)
-                                }
-                            }
-                            .buttonStyle(PressStyle())
+                            GridCell(title: a.title, subtitle: withDate ? releaseLine(a) : a.artistLine, cover: a.coverUri) { navigate(.album(a.id)) }
                         }
                     }
                     .padding(16).padding(.bottom, 8)
                 }
             }
         }
-        .screen("Новинки ваших артистов")
+        .screen(title)
+    }
+}
+
+/// «Популярные плейлисты», all of them.
+struct PopularPlaylistsScreen: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.navigate) private var navigate
+    var body: some View {
+        Loader("playlists", cache: "home", load: { try await app.popularPlaylists() }) { list in
+            ScrollView {
+                LazyVGrid(columns: gridColumns, spacing: 18) {
+                    ForEach(list) { p in GridCell(title: p.title, subtitle: nil, cover: p.coverUri) { navigate(.playlist(p.uid, p.kind)) } }
+                }
+                .padding(16).padding(.bottom, 8)
+            }
+        }
+        .screen("Популярные плейлисты")
+    }
+}
+
+private let gridColumns = [GridItem(.flexible(), spacing: 12, alignment: .top), GridItem(.flexible(), spacing: 12, alignment: .top)]
+
+private struct GridCell: View {
+    let title: String
+    let subtitle: String?
+    let cover: String?
+    let onTap: () -> Void
+    var body: some View {
+        Button(action: onTap) {
+            VStack(alignment: .leading, spacing: 6) {
+                CachedCover(uri: cover)
+                Text(title).font(.subheadline.weight(.medium)).lineLimit(1).foregroundStyle(.white)
+                if let subtitle, !subtitle.isEmpty { Text(subtitle).font(.caption).lineLimit(1).foregroundStyle(Theme.muted) }
+            }
+        }
+        .buttonStyle(PressStyle())
     }
 }
 
@@ -377,7 +458,7 @@ struct AlbumScreen: View {
     @Environment(\.navigate) private var navigate
     let id: String
     var body: some View {
-        Loader(id, load: { await app.restore.fillAlbum(try await app.api.album(id), api: app.api) }) { album in
+        Loader(id, cache: "album", load: { await app.restore.fillAlbum(try await app.api.album(id), api: app.api) }) { album in
             let tracks = album.tracks
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -399,7 +480,7 @@ struct ArtistScreen: View {
     @Environment(\.navigate) private var navigate
     let id: String
     var body: some View {
-        Loader(id, load: {
+        Loader(id, cache: "artist", load: {
             var page = try await app.api.artist(id)
             page.popular = await app.restore.fillArtist(id, page.popular, api: app.api)
             return page
@@ -438,7 +519,7 @@ struct PlaylistScreen: View {
     let uid: String
     let kind: String
     var body: some View {
-        Loader(uid + ":" + kind, load: { let (p, t) = try await app.api.playlist(uid, kind); return (p, app.restore.fixAll(t)) }) { (data: (Playlist, [Track])) in
+        Loader(uid + ":" + kind, cache: "playlist", load: { let (p, t) = try await app.api.playlist(uid, kind); return (p, app.restore.fixAll(t)) }) { (data: (Playlist, [Track])) in
             let (p, tracks) = data
             ScrollView {
                 LazyVStack(spacing: 0) {
@@ -496,7 +577,7 @@ struct CollectionScreen: View {
                 EntryRow(icon: "arrow.counterclockwise.circle.fill", title: "База мода", subtitle: "Треки, которые Яндекс заблокировал") { navigate(.base) }
                 if let uid = app.account?.uid {
                     SectionTitle(text: "Плейлисты")
-                    Loader(uid, load: { try await app.api.playlists(uid) }) { list in
+                    Loader(uid, cache: "my-playlists", load: { try await app.api.playlists(uid) }) { list in
                         LazyVStack(spacing: 0) {
                             ForEach(list) { p in
                                 Button { navigate(.playlist(p.uid, p.kind)) } label: {
@@ -555,7 +636,7 @@ struct LikesScreen: View {
 struct ChartScreen: View {
     @Environment(AppModel.self) private var app
     var body: some View {
-        Loader("chart", load: { app.restore.fixAll(try await app.api.chart()) }) { chart in
+        Loader("chart", cache: "home", load: { try await app.chart() }) { chart in
             ScrollView {
                 LazyVStack(spacing: 0) {
                     PlayButtons(tracks: chart)
