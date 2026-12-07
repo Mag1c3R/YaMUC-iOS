@@ -266,7 +266,9 @@ final class Api {
         let version = o.string("version")
         return Track(id: id, albumId: album?.id(), title: o.string("title"), version: version.isEmpty ? nil : version,
                      artists: parseArtists(o.objects("artists")), coverUri: cover, durationMs: o.int64("durationMs"),
-                     available: o.bool("available", true), explicit: o.string("contentWarning") == "explicit")
+                     available: o.bool("available", true), explicit: o.string("contentWarning") == "explicit",
+                     lufs: o.obj("r128")?.double("i"), peakDb: o.obj("r128")?.double("tp"),
+                     fadeOut: o.obj("fade")?.double("outStart").flatMap { $0 > 0 ? $0 : nil })
     }
 
     static func parseAlbum(_ o: JSON) -> Album? {

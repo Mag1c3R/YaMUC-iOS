@@ -4,7 +4,7 @@ import Accelerate
 
 /// The automix's moves, moment by moment, as plain numbers: the live mix and the rendered one follow the same script.
 struct MixScript: Sendable {
-    enum Style: Sendable { case fade, blend, echo }
+    enum Style: Sendable { case fade, blend, dj }
     /// On the playing track: the mix starts, the next track takes over, the mix ends; when the next track comes in.
     let start: Double, swap: Double, end: Double, inAt: Double
     /// Where the next track starts, and the playing track's beat.
@@ -12,6 +12,10 @@ struct MixScript: Sendable {
     /// The next track's speed against this one's, and this one's speed once it has reached the next one's tempo.
     let rate: Float, outSpeed: Float
     let style: Style
+    /// The mids change over between these, on the playing track (a beat apart: a clean swap, for clashing keys).
+    var midFrom: Double = 0, midTo: Double = 0
+    /// The next track's level and this one's during the mix, dB, so that both sound as loud.
+    var trimIn: Float = 0, trimOut: Float = 0
 
     var length: Double { max(0.001, end - start) }
 
@@ -25,45 +29,48 @@ struct MixScript: Sendable {
 
     struct Deck { var volume: Float = 1; var knobs = BassKnob.Knobs() }
 
-    /// Both decks' levels and DJ controls at `pos` on the playing track.
+    /// Asymmetric equal-power curves: what comes in rises late, what goes stays up long.
+    private static func up(_ t: Double) -> Float { Float(pow(sin(min(1, max(0, t)) * .pi / 2), 1.3)) }
+    private static func down(_ t: Double) -> Float { Float(pow(cos(min(1, max(0, t)) * .pi / 2), 0.8)) }
+
+    /// Both decks' levels and DJ controls at `pos` on the playing track. Same as the Android app's mix.
     func levels(_ pos: Double) -> (out: Deck, inn: Deck) {
-        var o = Deck(), i = Deck(volume: 0, knobs: BassKnob.Knobs(lowDB: -26))
+        var o = Deck(), i = Deck(volume: 0)
+        i.knobs.trimDB = trimIn
         let k = min(1, max(0, (pos - start) / length))
-        let swapped = pos >= swap
-        let lead = min(1, max(0, (pos - start) / max(0.001, swap - start)))
         switch style {
         case .fade:
             o.volume = Float(cos(k * .pi / 2))
-            i = Deck(volume: Float(sin(k * .pi / 2)))
+            i.volume = Float(sin(k * .pi / 2))
         case .blend:
-            if !swapped {
-                // The intro comes up fast under the playing track, without its bass.
-                if pos >= inAt { i.volume = Float(0.9 * sqrt(min(1, lead / 0.25))) }
-            } else {
-                // The basses change places on the downbeat; the old track is filtered out and fades.
-                let t = min(1, max(0, (pos - swap) / max(0.001, end - swap)))
-                i = Deck()
-                o.knobs.lowDB = -26
-                o.knobs.highPassHz = Float(40 * pow(1500.0 / 40.0, t))
-                o.volume = Float(cos(t * .pi / 2))
-            }
-        case .echo:
-            let lastBar = swap - 4 * beat
-            let echoSec = Float(min(1.2, max(0.15, beat)))
-            if !swapped {
-                if inAt < lastBar, pos >= inAt { i.volume = Float(0.85 * sqrt(min(1, lead / 0.25))) }
-                if pos >= lastBar {
-                    // The last bar: the filter sweeps up; the last beat goes into the echo.
-                    let t = min(1, max(0, (pos - lastBar) / max(0.001, swap - lastBar)))
-                    o.knobs.highPassHz = Float(30 * pow(800.0 / 30.0, t))
-                    o.knobs.echoSec = echoSec
-                    o.knobs.echoSend = t >= 0.75 ? 1 : 0
-                }
-            } else {
-                // The drop: the next track in full; of the old one only its echo, without bass, dies away.
-                i = Deck()
-                o.knobs = BassKnob.Knobs(lowDB: -26, highPassHz: 800, dry: 0, echoSend: 0, echoSec: echoSec)
-            }
+            // An isolator blend over the whole overlap: the next track's highs come in first (and this one's go), then
+            // the mids, and on the swap the basses change places; then what is left of this track fades.
+            let hx = (pos - start) / (0.3 * length)
+            let mx = (pos - midFrom) / max(0.001, midTo - midFrom)
+            let swapped = pos >= swap
+            i.knobs.high = Self.up(hx); o.knobs.high = Self.down(hx)
+            i.knobs.mid = Self.up(mx); o.knobs.mid = Self.down(mx)
+            i.knobs.low = swapped ? 1 : 0; o.knobs.low = swapped ? 0 : 1
+            i.volume = pos >= inAt ? 1 : 0
+            o.volume = swapped ? Float(cos(min(1, max(0, (pos - swap) / max(0.001, end - swap))) * .pi / 2)) : 1
+            // This track is turned down over the first bars when the next one could not be turned up enough.
+            o.knobs.trimDB = trimOut * Float(min(1, max(0, (pos - start) / (16 * beat))))
+            // The build: over the 2 bars before the swap a filter takes this track's bass and body away, then thins it
+            // further while it fades.
+            let build = (pos - (swap - 8 * beat)) / (8 * beat)
+            let after = min(1, max(0, (pos - swap) / max(0.001, end - swap)))
+            o.knobs.highPassHz = build <= 0 ? 0 : !swapped ? Float(40 * pow(10, build)) : Float(400 * pow(3, after))
+        case .dj:
+            // This track: the filter sweeps up over its last 4 bars, an echo of a beat takes the last one; on the cut
+            // its sound stops and the echo rings out as it fades. The next track comes in on the cut, whole.
+            let f = min(1, max(0, (pos - start) / max(0.001, swap - start)))
+            var e = beat; while e > 1.2 { e /= 2 }; while e < 0.3 { e *= 2 }
+            o.knobs.echoSec = Float(e)
+            let last = Float(min(1, max(0, (f - 0.75) / 0.25)))
+            if pos < swap { o.knobs.highPassHz = Float(40 * pow(30, f)); o.knobs.echoSend = 0.5 * last; o.knobs.dry = 1 - 0.2 * last }
+            else { o.knobs.highPassHz = 1200; o.knobs.echoSend = 0; o.knobs.dry = 0 }
+            i.volume = pos >= swap ? 1 : 0
+            o.volume = pos < swap ? 1 : Float(cos(min(1, max(0, (pos - swap) / max(0.001, end - swap))) * .pi / 2))
         }
         return (o, i)
     }

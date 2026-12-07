@@ -77,6 +77,8 @@ final class Player {
     @ObservationIgnored private var outMuted = false
     /// The next track is running under the piece's end, on its clock.
     @ObservationIgnored private var spareRunning = false
+    /// The piece's time when last seen moving, and when (uptime).
+    @ObservationIgnored private var pieceSeen: (t: Double, at: Double) = (-1, 0)
     /// The playing track's beats, worked out once it starts (for the screen to pulse with).
     @ObservationIgnored private var pulse: (id: String, p: Pulse)?
     @ObservationIgnored private var pulseFor: String?
@@ -113,7 +115,7 @@ final class Player {
         }
     }
 
-    private enum MixStyle: String { case fade = "Кроссфейд", blend = "Бас-свап эквалайзером", echo = "Эхо и фильтр" }
+    private enum MixStyle: String { case fade = "Кроссфейд", blend = "Сведение по полосам", dj = "Фильтр и эхо" }
 
     private struct MixPlan {
         let current: String, next: String, kind: Transition, duration: Double
@@ -124,11 +126,15 @@ final class Player {
         let rate: Float, beat: Double, aligned: Bool, style: MixStyle
         /// This track's speed once it has reached the next one's tempo.
         var outSpeed: Float = 1
+        /// The mids change over between these (a beat apart: a clean swap, for clashing keys).
+        var midFrom: Double = 0, midTo: Double = 0
+        /// The next track's level and this one's during the mix, dB, so that both sound as loud.
+        var trimIn: Float = 0, trimOut: Float = 0
         var length: Double { max(0.001, end - start) }
         var key: String { "\(current)>\(next):\(kind.rawValue):\(start)" }
         var script: MixScript {
             MixScript(start: start, swap: swap, end: end, inAt: inAt, nextStart: nextStart, beat: beat, rate: rate, outSpeed: outSpeed,
-                      style: style == .blend ? .blend : style == .echo ? .echo : .fade)
+                      style: style == .blend ? .blend : style == .dj ? .dj : .fade, midFrom: midFrom, midTo: midTo, trimIn: trimIn, trimOut: trimOut)
         }
         /// The mix is rendered ahead (the tempo glides); a crossfade plays live.
         var rendered: Bool { kind == .automix }
@@ -585,6 +591,13 @@ final class Player {
     private func mixTick() {
         followBeats()
         if mixing { mixStep(); return }
+        // The next track's level was matched to the last one's for the mix; it eases back to its own over 20 s.
+        if let e = trimEase, let knob = avp.currentItem.flatMap({ items[ObjectIdentifier($0)]?.knob }) {
+            let k = Float(min(1, (ProcessInfo.processInfo.systemUptime - e.at) / 20))
+            knob.trimDB = k >= 1 ? 0 : e.from * (1 - k * k * (3 - 2 * k))
+            if k >= 1 { trimEase = nil }
+        }
+        guardSound()
         guard transition != .none, let cur = current, let sp = spare, queue.indices.contains(sp.index),
               avp.currentItem != nil, cur.id != spareBlocked else { publish(nil); return }
         let next = queue[sp.index]
@@ -613,7 +626,7 @@ final class Player {
                 if !cuedForRender, sp.item.status == .readyToPlay {
                     cuedForRender = true; cued = false
                     let knob = items[ObjectIdentifier(sp.item)]?.knob
-                    knob?.rest()
+                    knob?.restAll(); knob?.trimDB = pl.trimIn
                     // Quiet until the piece's last moments, then up as the piece fades: the same samples, so no seam.
                     knob?.setFade(.init(from: r.exit - r.fade, to: r.exit, out: false))
                     sp.player.automaticallyWaitsToMinimizeStalling = false
@@ -640,8 +653,8 @@ final class Player {
             cued = true; cuedForRender = false
             sp.player.automaticallyWaitsToMinimizeStalling = true
             let knob = items[ObjectIdentifier(sp.item)]?.knob
-            knob?.rest()
-            if pl.kind == .automix { knob?.gainDB = -26 }
+            knob?.restAll()
+            knob?.set(pl.script.levels(pl.inAt).inn.knobs)
             sp.player.seek(to: CMTime(seconds: pl.nextStart, preferredTimescale: 1000), toleranceBefore: .zero, toleranceAfter: .zero)
         }
         if cued, playing, avp.rate != 0, pos >= pl.start {
@@ -721,10 +734,10 @@ final class Player {
             let outFile = await localFile(outEntry)
             let inFile = await localFile(inEntry)
             var out: Features?, inn: Features?
-            if let outFile { out = await Analyzer.analyze(outFile, from: d - 60, to: d, ending: true) }
-            if let inFile { inn = await Analyzer.analyze(inFile, from: 0, to: 60, ending: false) }
+            if let outFile { out = await Analyzer.analyze(outFile, from: d - 90, to: d, ending: true) }
+            if let inFile { inn = await Analyzer.analyze(inFile, from: 0, to: 75, ending: false) }
             guard !Task.isCancelled, planningKey == key else { return }
-            let p = Self.automix(cur.id, next.id, d, out, inn)
+            let p = Self.automix(cur, next, d, out, inn)
             if plans.count > 20 { plans.removeAll() }
             plans[key] = p; plan = p; planningKey = nil
         }
@@ -744,115 +757,196 @@ final class Player {
         return nil
     }
 
-    /// Automix the way a DJ mixes; see `Mixer` in the Android app for the same plan in words. The swap is the
-    /// downbeat where this track's loud part ends and the next one's drop comes in. This track rides to the next one's tempo; matched ones
-    /// blend (intro under the end without bass, bass swap, filter out); others echo out (filter sweep, last
-    /// beat into an echo, the drop on the swap).
-    private static func automix(_ cur: String, _ next: String, _ d: Double, _ out: Features?, _ inn: Features?) -> MixPlan {
-        // The tempo ratio, or of its double or half, whichever is nearest (a 70 BPM track mixes with a 140 one).
-        // Like a DJ riding the pitch: this track speeds up or slows down all the way to the next one's tempo
-        // (up to ×1.5), and the next one comes in at its own; then the beats are laid on each other.
-        var rate: Float = 1, outSpeed: Float = 1
-        var ratio = 1.0
+    /// The most a track's tempo is changed (past it the stretch is heard), and the score a blend needs.
+    private static let maxStretch = 0.08, confidenceMin = 0.55
+
+    /// Automix the way a DJ mixes; the same rules as `Mixer` in the Android app, which describes them in words.
+    private static func automix(_ curT: Track, _ nextT: Track, _ d: Double, _ out: Features?, _ inn: Features?) -> MixPlan {
+        let cur = curT.id, next = nextT.id
+        let (trimIn, trimOut) = loudness(curT, nextT, out, inn)
+        // The tempo ratio, or of its double or half, whichever is nearest (a 70 BPM track mixes with a 140 one). The
+        // playing track rides to the next one's tempo; past ±8 % that would be heard, so then no blend at all.
+        var ratio0 = 1.0
         if let out, let inn, out.bpm > 0, inn.bpm > 0 {
-            ratio = [1.0, 2.0, 0.5].map { out.bpm / (inn.bpm * $0) }.min { abs(log($0)) < abs(log($1)) }!
+            ratio0 = [1.0, 2.0, 0.5].map { out.bpm / (inn.bpm * $0) }.min { abs(log($0)) < abs(log($1)) }!
         }
-        let matched = out != nil && inn != nil && abs(log(ratio)) <= log(1.5)
-        if matched { rate = Float(ratio); outSpeed = Float(1 / ratio) }
-        let aligned = matched && out?.hasGrid == true && inn?.hasGrid == true
-        let beat = (out?.beat ?? 0) > 0 ? out!.beat : 0.5
-        let bar = 4 * beat
+        let stretchOk = (out?.bpm ?? 0) > 0 && (inn?.bpm ?? 0) > 0 && abs(log(ratio0)) <= log(1 + maxStretch)
+        // Where this track's music ends: its loud part, or where Yandex says it starts to fade.
+        let fadeAt = curT.fadeOut.flatMap { $0 > d / 2 && $0 < d ? $0 : nil }
+        let outEnd = min(out?.bodyEnd ?? (d - 4), fadeAt ?? d, d - 1)
         let earliest = max(d / 3, 20)
-        var swap = out.map { $0.hasGrid ? $0.nearestBar($0.bodyEnd) : $0.bodyEnd } ?? (d - 4)
-        swap = min(d - 1, max(earliest + bar, swap))
-        let first = inn?.firstSound ?? 0
-        let drop = max(first, inn.map { $0.hasGrid ? $0.nearestBar($0.bodyStart) : $0.bodyStart } ?? first)
-        let intro = drop - first
-        let quietIntro = intro > 2 && (inn?.introDb ?? 0) <= -9
-        // A layout: where the mix starts, where the next track comes in, where it ends, and where it is cued.
-        struct Layout { var style: MixStyle; var start: Double; var inAt: Double; var end: Double; var nextStart: Double }
-        func layout(_ style: MixStyle, lead: Double, tail: Double, under: Bool) -> Layout {
-            let start: Double, inAt: Double, end: Double
-            if style == .blend {
-                start = max(earliest, swap - lead * bar); inAt = start
-                end = min(swap + tail * bar, d - 0.3)
-            } else {
-                // With the tempo to ride, the mix takes at least 4 bars (8 without an intro), for the glide.
-                if under { start = max(earliest, swap - min(8, max(matched ? 4 : 1, (intro / bar).rounded(.down))) * bar) }
-                else if matched { start = max(earliest, swap - 8 * bar) }
-                else { start = swap - bar }
-                inAt = under ? start : swap - 0.3
-                end = min(swap + 2.5, d - 0.3)
+
+        // Without any beat: an 8-second equal-power crossfade where the music ends, tempos untouched.
+        func fade(_ why: String) -> MixPlan {
+            let end = min(outEnd, d - 0.3), start = end - 8
+            let nextStart = max(0, (inn?.firstSound ?? 0) - 0.1)
+            NSLog("YMUC automix plan: %@", "\(cur)→\(next) FADE \(String(format: "%.1f-%.1f", start, end)) (8 s) next from \(String(format: "%.2f", nextStart)), trim in \(String(format: "%.1f", trimIn)) dB — \(why)")
+            return MixPlan(current: cur, next: next, kind: .automix, duration: d, start: start, swap: start + 4, end: end, nextStart: nextStart, inAt: start,
+                           rate: 1, beat: out?.beat ?? 0.5, aligned: false, style: .fade, trimIn: trimIn)
+        }
+        // When no blend fits: a DJ cut on a phrase (filter and echo out, the next track in on a downbeat), as Android's.
+        func fallback(_ why: String, _ best: Double? = nil) -> MixPlan {
+            guard let o = out, o.hasGrid else { return fade(why) }
+            let bar = 4 * o.beat
+            let sure = o.phraseSure >= 0.15
+            let unit = sure ? 8 * bar : 4 * bar
+            let x0 = sure ? o.phraseAtOrBefore(outEnd) : o.barAtOrBefore(outEnd)
+            // Not in the middle of a sung line: up to two phrases earlier while a voice runs over the cut, else the
+            // nearest bar before it where the voice rests.
+            var x = x0, shift = 0
+            let phrases = (0...2).map { x0 - Double($0) * unit }
+            let tries = phrases + (1...15).map { x0 - Double($0) * bar }.filter { b in !phrases.contains { abs(b - $0) < 0.001 } }
+            for (k, c) in tries.enumerated() {
+                if c - 4 * bar < earliest { continue }
+                if !o.voiced(c - 0.6) && !o.voiced(c + 0.3) { x = c; shift = k; break }
             }
-            var nextStart = drop - (swap - inAt) * Double(rate)
-            if nextStart < 0 {
-                let nbar = (inn?.beat ?? 0) > 0 ? inn!.beat * 4 : bar * Double(rate)
-                nextStart = aligned ? nextStart + ceil(-nextStart / nbar) * nbar : 0
+            if x - 4 * bar < earliest { return fade(why) }
+            let end = min(x + 2 * bar, d - 0.3)
+            var nextStart = 0.0, drop = false
+            if let i = inn {
+                drop = i.hasGrid && i.bodyStart - i.firstSound <= 16
+                nextStart = !i.hasGrid ? max(0, i.firstSound - 0.05) : drop ? max(i.firstSound, i.downbeat + ((i.bodyStart - i.downbeat) / i.beat).rounded() * i.beat) : i.barAtOrAfter(i.firstSound)
             }
-            return Layout(style: style, start: start, inAt: inAt, end: end, nextStart: nextStart)
+            NSLog("YMUC automix plan: %@", "\(cur)→\(next) DJ cut \(String(format: "%.2f", x)) (filter from \(String(format: "%.2f", x - 4 * bar)), echo out to \(String(format: "%.2f", end))) " +
+                  "phrase \(o.onPhrase(x)), try \(shift), voice at cut \(o.voiced(x - 0.6) || o.voiced(x + 0.3)); next from \(String(format: "%.2f", nextStart)) " +
+                  "(\(drop ? "its drop" : "first downbeat")), trim in \(String(format: "%.1f", trimIn)) dB — \(why)\(best.map { String(format: " (best blend %.2f)", $0) } ?? "")")
+            return MixPlan(current: cur, next: next, kind: .automix, duration: d, start: x - 4 * bar, swap: x, end: end, nextStart: nextStart, inAt: x,
+                           rate: 1, beat: o.beat, aligned: false, style: .dj, trimIn: trimIn)
         }
-        // Where the next track is when this one is at `p` (its drop is on the swap).
-        func inTime(_ l: Layout, _ p: Double) -> Double {
-            p < swap ? l.nextStart + (p - l.inAt) * Double(rate) : drop + (p - swap)
-        }
-        // How long both voices sound together before and after the swap. After an echo's swap only its echo is left.
-        func voices(_ l: Layout) -> (before: Double, after: Double) {
-            guard let out, let inn, !out.voice.isEmpty, !inn.voice.isEmpty else { return (0, 0) }
-            var before = 0.0, after = 0.0
-            var p = max(l.inAt, l.start)
-            while p < (l.style == .echo ? swap : l.end) {
-                if out.voiced(p) && inn.voiced(inTime(l, p)) { if p < swap { before += 0.5 } else { after += 0.5 } }
-                p += 0.5
-            }
-            return (before, after)
-        }
-        // How well the notes of what plays together go together (nil: one of them is drums or noise, or unheard).
-        func harmony(_ l: Layout) -> Double? {
-            let from = max(l.inAt, l.start), to = l.style == .echo ? swap : min(l.end, swap + 2 * bar)
-            guard to - from >= 2, let a = out?.notes(from, to), let b = inn?.notes(inTime(l, from), inTime(l, to)) else { return nil }
-            return Listen.harmony(a, b)
-        }
-        // A DJ keeps a long blend for tracks whose keys go together and whose voices don't overlap: clashing notes
-        // get the short way (the echo, the next track on the swap); a voice over a voice gets a shorter lead and
-        // tail, the echo if even 2 bars clash.
-        var why = ""
-        var l: Layout
-        if aligned {
-            let leadBars = min(8, max(4, (intro / (bar * Double(rate))).rounded(.down)))
-            l = layout(.blend, lead: leadBars, tail: 4, under: true)
-            if let h = harmony(l), h < 0.15 {
-                why = String(format: "keys clash (%.2f)", h)
-                l = layout(.echo, lead: 0, tail: 0, under: false)
-            } else {
-                if let h = harmony(l), h < 0.3 { l = layout(.blend, lead: min(leadBars, 4), tail: 2, under: true); why = String(format: "keys apart (%.2f)", h) }
-                var v = voices(l)
-                let alone = v
-                for lead in [4.0, 2.0] where v.before > 1 && (l.inAt < swap - lead * bar - 0.01) {
-                    l = layout(.blend, lead: lead, tail: (l.end - swap) / bar, under: true); v = voices(l)
+        guard let o = out, let i = inn else { return fallback("not analysed") }
+        guard stretchOk else { return fallback(String(format: "tempo %.1f/%.1f is more than ±8 %% apart", o.bpm, i.bpm)) }
+        guard o.hasGrid, i.hasGrid else { return fallback("no beat grid") }
+
+        let beat = o.beat, bar = 4 * beat, phrase = 8 * bar
+        let first = i.firstSound
+        let drop = max(first, i.nearestBar(i.bodyStart))
+        // The swap (the basses change places) goes on the last phrase start before the end of the music.
+        let swap0 = o.phraseSure >= 0.15 ? o.phraseAtOrBefore(outEnd) : o.barAtOrBefore(outEnd)
+
+        struct Cand { let shift: Int, lead: Int; let start: Double, swap: Double, end: Double; var nextStart: Double; let hardMid: Bool
+                      let midFrom: Double, midTo: Double; var rate: Double; let score: Double; let parts: String }
+        var cands: [Cand] = []
+        for shift in 0...2 {
+            for lead in [16, 8] {
+                let swap = swap0 - Double(shift) * phrase
+                let start = swap - Double(lead) * bar
+                guard start >= earliest else { continue }
+                let tail = max(2, Int((Double(lead) * 0.15 / 0.85).rounded()))
+                let end = min(swap + Double(tail) * bar, d - 0.3)
+                let len = end - start
+                let nbar = 4 * i.beat
+                var anchors: [Double] = []
+                for a in [drop, drop + 8 * nbar, drop - 8 * nbar] where a >= first && !anchors.contains(a) { anchors.append(a) }
+                for anchor in anchors {
+                    var nextStart = anchor - (swap - start) * ratio0
+                    if nextStart < 0 { nextStart += ceil(-nextStart / nbar) * nbar }
+                    let landed = nextStart + (swap - start) * ratio0
+                    let ns = nextStart
+                    func inTime(_ p: Double) -> Double { ns + (p - start) * ratio0 }
+                    for hard in [false, true] {
+                        let m = o.barAtOrBefore(start + len / 2 + bar / 2)
+                        let midFrom = hard ? m - beat / 2 : start + 0.35 * len
+                        let midTo = hard ? m + beat / 2 : start + 0.65 * len
+                        // Tempo: how far it rides, and whether both beats were steady.
+                        let tq = 1 - abs(log(ratio0)) / log(1 + maxStretch)
+                        let t = (0.5 + 0.5 * tq) * (o.steady && i.steady ? 1 : 0.6)
+                        // Keys: only where both tracks' notes are heard together. A clean mid swap keeps them apart.
+                        var h: Double?
+                        if let a = o.notes(start, swap), let b = i.notes(inTime(start), inTime(swap)) { h = Listen.harmony(a, b) }
+                        let hs = hard ? 0.75 : h.map { min(1, max(0, ($0 + 0.1) / 0.6)) } ?? 0.7
+                        // Voices: seconds where both sing while both mids are up; with a clean swap, a line cut off at it.
+                        var v = 0.0
+                        if !hard { var p = midFrom; while p < midTo { if o.voiced(p) && i.voiced(inTime(p)) { v += 0.5 }; p += 0.5 } }
+                        else { var p = m - 1; while p < m + 1 { if o.voiced(p) { v += 0.25 }; if i.voiced(inTime(p)) { v += 0.25 }; p += 0.5 } }
+                        let vs = 1 - min(1, v / 3)
+                        let ph = 0.5 * (o.onPhrase(swap) ? 1 : 0.5) + 0.5 * (i.onPhrase(landed) ? 1 : 0.5)
+                        let ov = min(1, max(0, ((end - start) / bar - 4) / 12))
+                        let score = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov - 0.04 * Double(shift)
+                        let parts = String(format: "tempo %.2f keys %.2f(%@) voices %.2f(%.1fs) phrase %.2f overlap %.2f", t, hs, h.map { String(format: "%.2f", $0) } ?? "-", vs, v, ph, ov)
+                        cands.append(Cand(shift: shift, lead: lead, start: start, swap: swap, end: end, nextStart: nextStart, hardMid: hard,
+                                          midFrom: midFrom, midTo: midTo, rate: ratio0, score: score, parts: parts))
+                    }
                 }
-                if v.after > 1 { l = layout(.blend, lead: (swap - l.start) / bar, tail: 1, under: true); v = voices(l) }
-                if v.before > 1 { why = "voices"; l = layout(.echo, lead: 0, tail: 0, under: false) }
-                else if v != alone { why += why.isEmpty ? "voices" : ", voices" }
-            }
-        } else {
-            l = layout(.echo, lead: 0, tail: 0, under: quietIntro)
-            if quietIntro {
-                if let h = harmony(l), h < 0.15 { why = String(format: "keys clash (%.2f)", h); l = layout(.echo, lead: 0, tail: 0, under: false) }
-                else if voices(l).before > 1 { why = "voices"; l = layout(.echo, lead: 0, tail: 0, under: false) }
             }
         }
-        let style = l.style, start = l.start, inAt = l.inAt, end = l.end, nextStart = l.nextStart
-        let keys = "\(out?.notes(swap - 30, swap).map(Listen.key) ?? "?")→\(inn?.notes(drop, drop + 30).map(Listen.key) ?? "?")"
-        let h = harmony(l).map { String(format: "%.2f", $0) } ?? "-"
-        let v = voices(l)
-        func share(_ f: Features?) -> String {
-            guard let f, !f.voice.isEmpty else { return "-" }
-            return "\(f.voice.filter { $0 >= 0.5 }.count * 100 / f.voice.count)%"
+        guard !cands.isEmpty else { return fallback("no room for 8 bars") }
+        cands.sort { $0.score > $1.score }
+        // Beats checked: the onsets of both, laid on each other. Confirmed, any offset and slow drift are put right and
+        // the drift must stay within 25 ms; too faint to tell (rap, vocals over little drums), the plan loses 0.10.
+        var chosen: Cand?, syncNote = "", best = -1.0
+        for var c in cands.prefix(6) {
+            if c.score < confidenceMin || c.score <= best { break }
+            let s = sync(o, i, start: c.start, swap: c.swap, nextStart: c.nextStart, rate: c.rate, beat: beat)
+            if !s.sure {
+                let sc = c.score - 0.10
+                NSLog("YMUC automix: candidate %.2f beats unconfirmed (peak %.1fσ), counts as %.2f", c.score, s.z, sc)
+                if sc >= confidenceMin && sc > best { best = sc; chosen = c; syncNote = String(format: "beats unconfirmed (peak %.1fσ), score %.2f", s.z, sc) }
+                continue
+            }
+            if s.drift > 0.025 { NSLog("YMUC automix: candidate %.2f rejected, beats drift %.0f ms", c.score, s.drift * 1000); continue }
+            let r = c.rate * (1 + s.slope)
+            if abs(log(r)) > log(1 + maxStretch) { continue }
+            c.rate = r; c.nextStart += s.offset * r
+            best = c.score; chosen = c
+            syncNote = String(format: "beats confirmed (peak %.1fσ): offset %.0f ms, drift %.0f ms fixed", s.z, s.offset * 1000, s.drift * 1000)
+            break
         }
-        NSLog("YMUC automix listen: %@", "keys \(keys) harmony \(h) voice \(share(out))/\(share(inn)) together \(v.before)+\(v.after) s\(why.isEmpty ? "" : " — " + why)")
-        NSLog("YMUC automix plan: %@", "\(cur)→\(next) \(style) mix \(Int(start))-\(Int(end)) swap \(String(format: "%.2f", swap)) next from \(String(format: "%.2f", nextStart)) plays at \(String(format: "%.2f", inAt)) drop \(String(format: "%.2f", drop)) ratio \(String(format: "%.3f", ratio)) speeds out \(String(format: "%.3f", outSpeed)) in \(String(format: "%.3f", rate))→1 bpm \(out?.bpm ?? 0)/\(inn?.bpm ?? 0) steady \(out?.steady ?? false)/\(inn?.steady ?? false)")
-        return MixPlan(current: cur, next: next, kind: .automix, duration: d, start: start, swap: swap, end: end, nextStart: nextStart, inAt: inAt,
-                       rate: rate, beat: beat, aligned: aligned, style: style, outSpeed: outSpeed)
+        guard let c = chosen else { return fallback(cands[0].score < confidenceMin ? "low score" : "beats do not meet", cands[0].score) }
+        NSLog("YMUC automix plan: %@", "\(cur)→\(next) BLEND mix \(String(format: "%.1f-%.1f", c.start, c.end)) overlap \(String(format: "%.1f", c.end - c.start)) s " +
+              "(\(Int(((c.end - c.start) / bar).rounded())) bars, lead \(c.lead)) swap \(String(format: "%.2f", c.swap)) (phrase \(o.onPhrase(c.swap)), \(c.shift) earlier) " +
+              "mids \(c.hardMid ? "cut on a beat" : "crossfade") next from \(String(format: "%.2f", c.nextStart)) ratio \(String(format: "%.3f", c.rate)) " +
+              "trim in \(String(format: "%.1f", trimIn)) out \(String(format: "%.1f", trimOut)) dB score \(String(format: "%.2f", best)): \(c.parts); \(syncNote)")
+        return MixPlan(current: cur, next: next, kind: .automix, duration: d, start: c.start, swap: c.swap, end: c.end, nextStart: c.nextStart, inAt: c.start,
+                       rate: Float(c.rate), beat: beat, aligned: true, style: .blend, outSpeed: Float(1 / c.rate), midFrom: c.midFrom, midTo: c.midTo,
+                       trimIn: trimIn, trimOut: trimOut)
+    }
+
+    /// Levels to make the next track as loud as this one: Yandex's loudness (r128), else the measured one, which only
+    /// ever turns down. A quieter next track is not pushed past its peak; this one is turned down instead.
+    private static func loudness(_ outT: Track, _ inT: Track, _ out: Features?, _ inn: Features?) -> (Float, Float) {
+        var diff = 0.0
+        if let a = outT.lufs, let b = inT.lufs { diff = a - b } else if let out, let inn { diff = min(0, out.loudDb - inn.loudDb) }
+        let want = min(6, max(-9, diff))
+        let room = max(0, -0.5 - (inT.peakDb ?? 0))
+        let up = want > 0 ? min(want, room) : want
+        return (Float(up), Float(want > up ? -(want - up) : 0))
+    }
+
+    /// Lays the next track's onsets on this one's over the whole lead and finds how late it is (within half a beat): the
+    /// best lag must stand at least 3σ above the others to count. Then each half on its own, near that lag: the change
+    /// between them is the drift, a small tempo error. Same as Android's.
+    private static func sync(_ o: Features, _ i: Features, start: Double, swap: Double, nextStart: Double, rate: Double, beat: Double)
+        -> (offset: Double, slope: Double, drift: Double, z: Double, sure: Bool) {
+        let none = (offset: 0.0, slope: 0.0, drift: 0.0, z: 0.0, sure: false)
+        let hop = o.hop
+        let a = max(start, o.heardFrom), b = min(swap, o.heardTo)
+        let n = Int((b - a) / hop)
+        guard n >= 200 else { return none }
+        let x = (0..<n).map { Double(o.onsetAt(a + Double($0) * hop)) }
+        func corr(_ from: Int, _ to: Int, _ lag: Double) -> Double {
+            let m = to - from
+            let y = (0..<m).map { Double(i.onsetAt(nextStart + (a + Double(from + $0) * hop + lag - start) * rate)) }
+            var mx = 0.0, my = 0.0
+            for j in 0..<m { mx += x[from + j]; my += y[j] }
+            mx /= Double(m); my /= Double(m)
+            var dot = 0.0, xx = 0.0, yy = 0.0
+            for j in 0..<m { let u = x[from + j] - mx, v = y[j] - my; dot += u * v; xx += u * u; yy += v * v }
+            return xx > 0 && yy > 0 ? dot / (xx * yy).squareRoot() : 0
+        }
+        let maxLag = Int(beat / 2 / hop)
+        let cs = (0...(2 * maxLag)).map { corr(0, n, Double($0 - maxLag) * hop) }
+        guard let k = cs.indices.max(by: { cs[$0] < cs[$1] }) else { return none }
+        let mean = cs.reduce(0, +) / Double(cs.count)
+        let sd = (cs.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(cs.count)).squareRoot()
+        let z = sd > 0 ? (cs[k] - mean) / sd : 0
+        let lag = Double(k - maxLag) * hop
+        func near(_ from: Int, _ to: Int) -> Double {
+            lag + Double((-6...6).max(by: { corr(from, to, lag + Double($0) * hop) < corr(from, to, lag + Double($1) * hop) }) ?? 0) * hop
+        }
+        let l1 = near(0, n / 2), l2 = near(n / 2, n)
+        let drift = l2 - l1
+        NSLog("YMUC automix: sync lag %.0f ms corr %.2f peak %.1fσ, halves %.0f/%.0f ms", lag * 1000, cs[k], z, l1 * 1000, l2 * 1000)
+        return (lag, drift / ((b - a) / 2), abs(drift), z, z >= 3.0)
     }
 
     private func mixStep() {
@@ -881,6 +975,12 @@ final class Player {
     /// started on the piece's clock, so it is already running, on the same sample, when the piece fades into it.
     private func renderStep(_ pl: MixPlan, _ sp: (player: AVQueuePlayer, item: AVPlayerItem, index: Int, id: String), _ r: MixRenderer.Result, _ md: AVPlayer) {
         let t = Self.time(md)
+        // The piece has to be running: a piece that failed or stands still (while it should play) would leave only
+        // the faded-out track, silence. Back to the track, where the piece had got to.
+        let now = ProcessInfo.processInfo.systemUptime
+        if md.currentItem?.status == .failed { NSLog("YMUC mix: the piece failed — back to the track"); abortMix(); return }
+        if md.rate == 0 || t != pieceSeen.t || t >= r.duration - 0.05 { pieceSeen = (t, now) }
+        else if now - pieceSeen.at > 1.2 { NSLog("YMUC mix: the piece stands still at %.2f — back to the track", t); pieceSeen = (-1, now); abortMix(); return }
         // The playing track's deck went quiet at the join: it rests now.
         if !outMuted, t >= r.fade + 0.15 { outMuted = true; avp.pause() }
         let pos = r.outAt(t)
@@ -915,9 +1015,16 @@ final class Player {
         old.removeAllItems()
         for k in items.keys where k != ObjectIdentifier(sp.item) { items[k]?.loader?.cancel(); items[k] = nil; itemStatus[k] = nil }
         avp = sp.player
-        avp.volume = 1
+        // The deck was started on a host time: AVFoundation mutes it for the start and unmutes it on its own. Its
+        // volume is set again here (a change, so it reaches the audio queue), in case that unmute did not land.
+        let deck = avp
+        deck.volume = 0.99
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { MainActor.assumeIsolated { if deck.volume == 0.99 { deck.volume = 1 } } }
         avp.automaticallyWaitsToMinimizeStalling = true
-        items[ObjectIdentifier(sp.item)]?.knob.rest()
+        if let knob = items[ObjectIdentifier(sp.item)]?.knob {
+            knob.rest()
+            trimEase = knob.trimDB != 0 ? (knob.trimDB, ProcessInfo.processInfo.systemUptime) : nil
+        }
         avp.actionAtItemEnd = repeatMode == .one ? .none : .advance
         bind(avp)
         let prev = current
@@ -930,6 +1037,7 @@ final class Player {
         playing = avp.rate != 0; buffering = false
         holdUntil = Date().addingTimeInterval(0.5)
         NSLog("YMUC mix: handed over at %.3f", position)
+        afterMix("handed over")
         waveTransition(from: prev, auto: true)
         updateNowPlaying()
         preloadNext()
@@ -950,15 +1058,75 @@ final class Player {
             playing = wasPlaying
         }
         avp.volume = 1
-        avp.currentItem.flatMap { items[ObjectIdentifier($0)]?.knob }?.rest()
+        avp.currentItem.flatMap { items[ObjectIdentifier($0)]?.knob }?.restAll()
+        trimEase = nil
         if let sp = spare {
-            items[ObjectIdentifier(sp.item)]?.knob.rest()
+            items[ObjectIdentifier(sp.item)]?.knob.restAll()
             sp.player.pause(); sp.player.volume = 0
             sp.player.automaticallyWaitsToMinimizeStalling = true
             sp.player.seek(to: CMTime(seconds: plan?.nextStart ?? 0, preferredTimescale: 1000))
         }
         cued = false; cuedForRender = false
         publish(nil)
+        afterMix("stopped")
+    }
+
+    /// After every mix: the playing deck at full volume, its controls at rest. Logged twice (with how loud the sound
+    /// going out is) and put right if anything was left.
+    private func afterMix(_ why: String) {
+        for delay in [1.0, 4.0] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, !self.mixing else { return }
+                    let knob = self.avp.currentItem.flatMap { self.items[ObjectIdentifier($0)]?.knob }
+                    let m = knob?.meter
+                    NSLog("YMUC mix: after (%@, +%.0fs): volume %.2f rate %.2f status %d knob %@ sound in %.3f out %.3f heard %.1fs ago, spare %@",
+                          why, delay, self.avp.volume, self.avp.rate, self.avp.timeControlStatus.rawValue, knob?.describe ?? "none",
+                          m?.inn ?? -1, m?.out ?? -1, m.map { ProcessInfo.processInfo.systemUptime - $0.at } ?? -1,
+                          self.spare.map { String(format: "volume %.2f rate %.2f", $0.player.volume, $0.player.rate) } ?? "none")
+                    self.guardSound()
+                }
+            }
+        }
+    }
+
+    @ObservationIgnored private var trimEase: (from: Float, at: Double)?
+    @ObservationIgnored private var silentSince: Double = 0
+    @ObservationIgnored private var lastKick: Double = 0
+    @ObservationIgnored private var lastLevelLog: Double = 0
+    @ObservationIgnored private var repairsSeen: (item: ObjectIdentifier?, count: Int) = (nil, 0)
+
+    /// Outside a mix nothing of it may stay on: the playing deck at full volume, its controls at rest. And if it plays
+    /// but no sound has gone through it for a while, its audio is started again where it is.
+    private func guardSound() {
+        guard !mixing, let item = avp.currentItem else { return }
+        let knob = items[ObjectIdentifier(item)]?.knob
+        if (avp.volume != 1 && avp.volume != 0.99) || knob?.atRest == false {
+            NSLog("YMUC mix: left over after a mix (volume %.2f, knob %@) — reset", avp.volume, knob?.describe ?? "none")
+            avp.volume = 1; knob?.rest()
+        }
+        if trimEase == nil, let knob, knob.trimDB != 0 { NSLog("YMUC mix: level left at %.1f dB — reset", knob.trimDB); knob.trimDB = 0 }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let knob {
+            let r = knob.repairs, id = ObjectIdentifier(item)
+            if repairsSeen.item != id { repairsSeen = (id, 0) }
+            if r > repairsSeen.count { NSLog("YMUC mix: the sound went off the numbers (%d times on this track) — filters started again", r); repairsSeen.count = r }
+            if now - lastLevelLog > 10, avp.timeControlStatus == .playing {
+                lastLevelLog = now
+                let m = knob.meter
+                NSLog("YMUC level: at %.1f volume %.2f in %.3f out %.3f, %@", Self.time(avp), avp.volume, m.inn, m.out, knob.describe)
+            }
+        }
+        guard let m = knob?.meter, m.at > 0, avp.timeControlStatus == .playing, seeking == 0 else { silentSince = 0; return }
+        let stuck = now - m.at > 2.5 || (m.inn > 0.02 && m.out < 0.0005)
+        if !stuck { silentSince = 0; return }
+        if silentSince == 0 { silentSince = now; return }
+        if now - silentSince > 1.5, now - lastKick > 10 {
+            lastKick = now; silentSince = 0
+            NSLog("YMUC mix: playing without sound (heard %.1fs ago, in %.3f out %.3f) — restarting the audio", now - m.at, m.inn, m.out)
+            knob?.rest(); avp.volume = 1
+            seek(Self.time(avp))
+        }
     }
 
     // MARK: Lock screen

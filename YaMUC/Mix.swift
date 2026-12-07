@@ -48,16 +48,14 @@ struct Mix: Equatable {
 /// 0 untouched, −26 gone), filter (a high-pass, 0 off), the track itself (dry, 1 or 0) and an echo
 /// (how much goes in, and its delay). The tap glides to whatever is set here, so nothing clicks.
 final class BassKnob: @unchecked Sendable {
-    struct Knobs { var lowDB: Float = 0, highPassHz: Float = 0, dry: Float = 1, echoSend: Float = 0, echoSec: Float = 0.5 }
+    /// The three bands of an isolator (0…1, 1 = untouched), the filter, the track itself and its echo, and the level
+    /// (dB, to match the next track's loudness to the playing one's).
+    struct Knobs { var low: Float = 1, mid: Float = 1, high: Float = 1, highPassHz: Float = 0, dry: Float = 1, echoSend: Float = 0, echoSec: Float = 0.5, trimDB: Float = 0 }
     private var lock = os_unfair_lock()
     private var value = Knobs()
     private func set(_ f: (inout Knobs) -> Void) { os_unfair_lock_lock(&lock); f(&value); os_unfair_lock_unlock(&lock) }
     private func get<T>(_ f: (Knobs) -> T) -> T { os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }; return f(value) }
-    var gainDB: Float { get { get { $0.lowDB } } set { set { $0.lowDB = newValue } } }
-    var highPassHz: Float { get { get { $0.highPassHz } } set { set { $0.highPassHz = newValue } } }
-    var dry: Float { get { get { $0.dry } } set { set { $0.dry = newValue } } }
-    var echoSend: Float { get { get { $0.echoSend } } set { set { $0.echoSend = newValue } } }
-    var echoSec: Float { get { get { $0.echoSec } } set { set { $0.echoSec = newValue } } }
+    var trimDB: Float { get { get { $0.trimDB } } set { set { $0.trimDB = newValue } } }
     func set(_ k: Knobs) { set { $0 = k } }
 
     /// A fade on the item's own clock, to the sample: out (1 to 0) or in (0 to 1) between `from` and `to` seconds of
@@ -66,8 +64,34 @@ final class BassKnob: @unchecked Sendable {
     private var fadeValue: Fade?
     func setFade(_ f: Fade?) { os_unfair_lock_lock(&lock); fadeValue = f; os_unfair_lock_unlock(&lock) }
 
-    /// Back to rest: the sound passes untouched.
-    func rest() { os_unfair_lock_lock(&lock); value = Knobs(); fadeValue = nil; os_unfair_lock_unlock(&lock) }
+    /// Back to rest: the sound passes untouched (the level stays: it eases back on its own after a mix).
+    func rest() { os_unfair_lock_lock(&lock); let t = value.trimDB; value = Knobs(); value.trimDB = t; fadeValue = nil; os_unfair_lock_unlock(&lock) }
+    func restAll() { os_unfair_lock_lock(&lock); value = Knobs(); fadeValue = nil; os_unfair_lock_unlock(&lock) }
+    var atRest: Bool {
+        os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }
+        let v = value
+        return v.low == 1 && v.mid == 1 && v.high == 1 && v.highPassHz == 0 && v.dry == 1 && v.echoSend == 0 && fadeValue == nil
+    }
+    var describe: String {
+        os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }
+        let f = fadeValue.map { String(format: " fade %@ %.1f-%.1f", $0.out ? "out" : "in", $0.from, $0.to) } ?? ""
+        return String(format: "bands %.2f/%.2f/%.2f hp %.0f dry %.2f echo %.2f trim %.1f", value.low, value.mid, value.high, value.highPassHz,
+                      value.dry, value.echoSend, value.trimDB) + f
+    }
+
+    /// How loud the sound comes in and goes out (peaks, falling), and when sound last went through (uptime, s).
+    private var meterValue: (inn: Float, out: Float, at: Double) = (0, 0, 0)
+    /// How many times the audio thread found the sound off the numbers and started its filters again.
+    private var repairValue = 0
+    /// For the audio thread: skipped rather than waited for.
+    func report(inn: Float, out: Float, repairs: Int = 0) {
+        guard os_unfair_lock_trylock(&lock) else { return }
+        meterValue = (max(inn, meterValue.inn * 0.9), max(out, meterValue.out * 0.9), ProcessInfo.processInfo.systemUptime)
+        repairValue = repairs
+        os_unfair_lock_unlock(&lock)
+    }
+    var repairs: Int { os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }; return repairValue }
+    var meter: (inn: Float, out: Float, at: Double) { os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }; return meterValue }
     /// For the audio thread: never waits.
     func tryRead() -> (Knobs, Fade?)? {
         guard os_unfair_lock_trylock(&lock) else { return nil }
@@ -96,8 +120,28 @@ struct Features {
     var heardFrom = 0.0
     var chroma: [Float] = []
     var voice: [Float] = []
+    /// A downbeat where an 8-bar phrase starts, and how clearly the music changes every 8 bars there (0…1; below
+    /// ~0.15 the phrase grid is a guess and only the bars are to be trusted).
+    var phrase = 0.0
+    var phraseSure = 0.0
+    /// The loud parts' level, dB (for loudness when Yandex does not give it).
+    var loudDb = 0.0
+    /// Onsets (kicks and hits) per `hop` seconds from `heardFrom`, for checking that two tracks' beats meet.
+    var onset: [Float] = []
+    var hop = 0.0116
 
     var hasGrid: Bool { beat > 0 }
+    var heardTo: Double { heardFrom + Double(onset.count) * hop }
+    /// The phrase start at or before `t` (a few ms late counts).
+    func phraseAtOrBefore(_ t: Double) -> Double { hasGrid ? phrase + ((t - phrase + 0.03) / (beat * 32)).rounded(.down) * beat * 32 : t }
+    /// The downbeat at or before `t`.
+    func barAtOrBefore(_ t: Double) -> Double { hasGrid ? downbeat + ((t - downbeat + 0.03) / (beat * 4)).rounded(.down) * beat * 4 : t }
+    /// `t` falls on a phrase start (within half a beat), with the phrase grid trusted.
+    func onPhrase(_ t: Double) -> Bool {
+        hasGrid && phraseSure >= 0.15 && abs(t - (phrase + ((t - phrase) / (beat * 32)).rounded() * beat * 32)) < beat / 2
+    }
+    /// The onset strength at `t` (0 outside what was heard).
+    func onsetAt(_ t: Double) -> Float { let i = Int(((t - heardFrom) / hop).rounded()); return onset.indices.contains(i) ? onset[i] : 0 }
     /// The notes of `a`…`b` seconds on the track, summed; nil outside what was heard.
     func notes(_ a: Double, _ b: Double) -> [Float]? {
         let n = chroma.count / 12
@@ -354,9 +398,40 @@ enum Analyzer {
                 down = start + (Double(bestPhase) + Double(bestBar) * period) * hopS
                 if conf < 0.06 { beat = 0 }
             }
+            // Phrases: music changes every 8 bars (a new verse, the drop, the outro). Of the 8 ways to lay an 8-bar
+            // grid on the bars, the one whose lines fall where the loudness and the bass change most. Same as Android.
+            var phrase = down, phraseSure = 0.0
+            if beat > 0 {
+                let barH = 4 * period
+                let h0 = (down - start) / hopS
+                let d0 = h0 - (h0 / barH).rounded(.down) * barH
+                let nb = Int((Double(count) - d0) / barH)
+                if nb >= 12 {
+                    var e = [Double](repeating: 0, count: nb), l = [Double](repeating: 0, count: nb)
+                    for b in 0..<nb {
+                        let a = Int((d0 + Double(b) * barH).rounded()), z = min(count, Int((d0 + Double(b + 1) * barH).rounded()))
+                        var sa = 0.0, sl = 0.0
+                        if z > a { for i in a..<z { sa += Double(all[i]); sl += Double(bass[i]) } }
+                        e[b] = 10 * log10(sa / Double(max(1, z - a)) + 1e-12); l[b] = 10 * log10(sl / Double(max(1, z - a)) + 1e-12)
+                    }
+                    var sums = [Double](repeating: 0, count: 8), ns = [Int](repeating: 0, count: 8)
+                    for b in 2..<(nb - 1) {
+                        let nov = abs((e[b] + e[b + 1]) - (e[b - 1] + e[b - 2])) / 2 + 0.5 * abs((l[b] + l[b + 1]) - (l[b - 1] + l[b - 2])) / 2
+                        sums[b % 8] += nov; ns[b % 8] += 1
+                    }
+                    let avg = (0..<8).map { ns[$0] > 0 ? sums[$0] / Double(ns[$0]) : 0 }
+                    let k = avg.indices.max { avg[$0] < avg[$1] } ?? 0
+                    let mean = avg.reduce(0, +) / 8
+                    phraseSure = min(1, max(0, (avg[k] - mean) / (mean + 1e-9)))
+                    phrase = start + (d0 + Double(k) * barH) * hopS
+                }
+            }
             func t(_ i: Int) -> Double { start + Double(i) * hopS }
-            return Features(beat: beat, downbeat: down, bpm: bpm, confidence: conf, firstSound: t(first), bodyStart: t(bodyStart),
-                            bodyEnd: t(bodyEnd), steady: steady && beat > 0, introDb: introDb)
+            var f = Features(beat: beat, downbeat: down, bpm: bpm, confidence: conf, firstSound: t(first), bodyStart: t(bodyStart),
+                             bodyEnd: t(bodyEnd), steady: steady && beat > 0, introDb: introDb)
+            f.phrase = phrase; f.phraseSure = phraseSure; f.loudDb = ref
+            f.onset = onset.map(Float.init); f.hop = hopS
+            return f
         }
     }
 }

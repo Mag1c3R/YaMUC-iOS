@@ -101,8 +101,21 @@ enum Listen {
     /// How alike two stretches' notes are: the correlation of their pitch-class profiles, −1…1. Nil when either is
     /// mostly noise or drums (its profile flat), which clashes with nothing.
     nonisolated static func harmony(_ a: [Float], _ b: [Float]) -> Double? {
-        guard a.count == 12, b.count == 12, tonal(a), tonal(b) else { return nil }
+        guard a.count == 12, b.count == 12, clear(a), clear(b) else { return nil }
         return correlation(a.map(Double.init), b.map(Double.init))
+    }
+
+    /// Notes clear enough to judge a key by: a strong spread, and a profile that looks like a key (rap over a drum
+    /// loop, or noise, has a weak, shapeless profile and is not judged). Same as the Android app's.
+    nonisolated static func clear(_ c: [Float]) -> Bool {
+        let m = c.reduce(0, +) / 12
+        guard m > 0 else { return false }
+        let sd = (c.reduce(0) { $0 + ($1 - m) * ($1 - m) } / 12).squareRoot()
+        guard sd / m >= 0.3 else { return false }
+        let x = c.map(Double.init)
+        var best = -2.0
+        for t in 0..<12 { for prof in [major, minor] { best = max(best, correlation(x, (0..<12).map { prof[($0 - t + 12) % 12] })) } }
+        return best >= 0.6
     }
 
     /// The profile has notes in it: its spread is a fifth of its mean or more.

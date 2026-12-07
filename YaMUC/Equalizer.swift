@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import Accelerate
 import MediaToolbox
 import Observation
 import os
@@ -117,14 +118,20 @@ final class EQProcessor {
     private var isFloat = true
     private let knob: BassKnob?
     private var cur = BassKnob.Knobs()
+    private var trim: Float = 1
     private var fade: BassKnob.Fade?
-    private var bassCoef = Coef()
-    private var bassStates: [State] = []
+    /// The isolator's crossovers: two Linkwitz–Riley pairs (two Butterworth stages each) at 200 Hz and 2.5 kHz.
+    private var lpCoef = Coef(), hiCoef = Coef()
+    private var xStates: [[State]] = []
     private var hpCoef = Coef()
     private var hpStates: [State] = []
     private var echo: [[Float]] = []
     private var echoAt = 0
     private var echoEnergy: Float = 0
+    /// A sample or a filter went off the numbers (NaN or infinite): the filters start again from silence. Without this
+    /// one bad value stays in a filter's memory for good and the track plays on as a flat, silent line.
+    private var broken = false
+    private var repairs = 0
 
     init(bass: BassKnob? = nil) { knob = bass }
 
@@ -134,9 +141,9 @@ final class EQProcessor {
         isFloat = f.mFormatFlags & kAudioFormatFlagIsFloat != 0 && f.mBitsPerChannel == 32
         channels = max(1, Int(f.mChannelsPerFrame))
         states = Array(repeating: Array(repeating: State(), count: 5), count: channels)
-        bassStates = Array(repeating: State(), count: channels)
+        xStates = Array(repeating: Array(repeating: State(), count: 4), count: channels)
         hpStates = Array(repeating: State(), count: channels)
-        bassCoef = Self.shelf(db: Double(cur.lowDB), rate: sampleRate)
+        lpCoef = Self.lowPass(hz: 200, rate: sampleRate); hiCoef = Self.highPass(hz: 2500, rate: sampleRate)
         hpCoef = Self.highPass(hz: Double(cur.highPassHz), rate: sampleRate)
         echo = Array(repeating: [Float](repeating: 0, count: Int(sampleRate * 1.6)), count: channels)
         echoAt = 0
@@ -151,6 +158,12 @@ final class EQProcessor {
             for i in 0..<5 { coefs[i] = Self.coef(band: i, db: Double(gains[i]), rate: sampleRate) }
         }
         guard isFloat, frames > 0 else { return }
+        let peakIn = knob != nil ? Self.peak(list) : 0
+        defer {
+            let (level, bad) = Self.scan(list)
+            if bad || broken { broken = false; repairs += 1; resetFilters(); Self.zero(list) }
+            knob?.report(inn: peakIn, out: bad ? 0 : level, repairs: repairs)
+        }
         if let knob {
             let read = knob.tryRead()
             if let read { fade = read.1 }
@@ -184,20 +197,16 @@ final class EQProcessor {
             }
             states[channel][b] = s
         }
-        // A little headroom so boosted bands do not clip.
+        // A little headroom so boosted bands do not clip. (A value off the numbers is not clipped to full scale.)
         var i = 0
-        for _ in 0..<frames { p[i] = max(-1, min(1, p[i])); i += stride }
+        for _ in 0..<frames { let v = p[i]; if v.isFinite { p[i] = max(-1, min(1, v)) } else { p[i] = 0; broken = true }; i += stride }
     }
 
-    /// The automix's DJ controls on this item: bass (low shelf), filter (high-pass), the track itself (dry) and an
-    /// echo. Each glides to where the knob says (bass 26 dB in 60 ms, filter in octaves, levels in 30 ms).
+    /// The automix's DJ controls on this item: an isolator (low, mid and high bands), the filter (high-pass), the
+    /// track itself (dry), an echo and the level. Each glides to where the knob says (a band all the way in 60 ms,
+    /// the filter in octaves, levels in 30 ms, the level in 200 ms). Same as the Android app's.
     private func deck(_ list: UnsafeMutablePointer<AudioBufferList>, _ frames: Int, target: BassKnob.Knobs, time: Double?) {
         let dt = Double(frames) / sampleRate
-        if cur.lowDB != target.lowDB {
-            let step = Float(26 * dt / 0.06)
-            cur.lowDB = abs(target.lowDB - cur.lowDB) <= step ? target.lowDB : cur.lowDB + (target.lowDB > cur.lowDB ? step : -step)
-            bassCoef = Self.shelf(db: Double(cur.lowDB), rate: sampleRate)
-        }
         if cur.highPassHz != target.highPassHz {
             if target.highPassHz <= 0 { cur.highPassHz = cur.highPassHz < 25 ? 0 : cur.highPassHz * Float(exp(-dt / 0.05)) }
             else if cur.highPassHz <= 0 { cur.highPassHz = 20 }
@@ -207,12 +216,16 @@ final class EQProcessor {
             }
             hpCoef = Self.highPass(hz: Double(cur.highPassHz), rate: sampleRate)
         }
+        func glide(_ a: Float, _ b: Float, _ secs: Double) -> Float { let l = Float(dt / secs); return a + max(-l, min(l, b - a)) }
+        let b0 = (cur.low, cur.mid, cur.high)
+        cur.low = glide(cur.low, target.low, 0.06); cur.mid = glide(cur.mid, target.mid, 0.06); cur.high = glide(cur.high, target.high, 0.06)
+        let t0 = trim
+        trim = glide(trim, powf(10, min(12, max(-24, target.trimDB)) / 20), 0.2)
         let d0 = cur.dry, s0 = cur.echoSend
-        let lim = Float(dt / 0.03)
-        let d1 = d0 + max(-lim, min(lim, target.dry - d0)), s1 = s0 + max(-lim, min(lim, target.echoSend - s0))
+        let d1 = glide(d0, target.dry, 0.03), s1 = glide(s0, target.echoSend, 0.03)
         cur.dry = d1; cur.echoSend = s1; cur.echoSec = target.echoSec
         let echoOn = s0 > 0 || s1 > 0 || echoEnergy > 1e-7
-        // The fade on the track's clock: its gain at this buffer's first frame, and its step per frame.
+        let split = b0 != (1, 1, 1) || (cur.low, cur.mid, cur.high) != (1, 1, 1)
         // The fade on the track's clock: x = 0…1 across it, per frame (x0 + n·dx), and whether it touches this buffer.
         var fx0 = 0.0, fdx = 0.0, fOut = true, fading = false
         if let f = fade, let time {
@@ -221,35 +234,35 @@ final class EQProcessor {
             let x1 = fx0 + fdx * Double(frames)
             fading = f.out ? x1 > 0 : fx0 < 1
         }
-        let identity = cur.lowDB == 0 && cur.highPassHz == 0 && d0 == 1 && d1 == 1 && !echoOn && !fading
-        if identity { return }
         let size = echo.first?.count ?? 1
         let delay = max(1, min(size - 1, Int(Double(cur.echoSec) * sampleRate)))
         var energy: Float = 0
         let abl = UnsafeMutableAudioBufferListPointer(list)
         let startAt = echoAt // every channel walks the echo from the same place
+        let lp = lpCoef, hc = hiCoef, h = hpCoef
         for (bi, buf) in abl.enumerated() {
             guard let raw = buf.mData else { continue }
             let p = raw.assumingMemoryBound(to: Float.self)
             let ch = interleaved ? Int(buf.mNumberChannels) : 1
             for c in 0..<ch {
                 let channel = interleaved ? c : bi
-                guard channel < bassStates.count else { continue }
-                let k = bassCoef, h = hpCoef
-                var st = bassStates[channel], hs = hpStates[channel]
+                guard channel < xStates.count else { continue }
+                var xs = xStates[channel], hs = hpStates[channel]
                 var at = startAt
                 var i = c
                 for n in 0..<frames {
-                    let x = Double(p[i])
-                    var y = k.b0 * x + k.b1 * st.x1 + k.b2 * st.x2 - k.a1 * st.y1 - k.a2 * st.y2
-                    st.x2 = st.x1; st.x1 = x; st.y2 = st.y1; st.y1 = y
-                    if cur.highPassHz > 0 {
-                        let z = h.b0 * y + h.b1 * hs.x1 + h.b2 * hs.x2 - h.a1 * hs.y1 - h.a2 * hs.y2
-                        hs.x2 = hs.x1; hs.x1 = y; hs.y2 = hs.y1; hs.y1 = z
-                        y = z
-                    }
                     let g = Float(n + 1) / Float(frames)
-                    var o = Float(y) * (d0 + (d1 - d0) * g)
+                    let x = Double(p[i])
+                    // Low and high from the crossovers (always run, so they are settled when a band moves); the mid is
+                    // what is left: all bands at 1 is the sound itself.
+                    let lo = Self.run(lp, &xs[1], Self.run(lp, &xs[0], x)), hi = Self.run(hc, &xs[3], Self.run(hc, &xs[2], x))
+                    var y = x
+                    if split {
+                        let gl = Double(b0.0 + (cur.low - b0.0) * g), gm = Double(b0.1 + (cur.mid - b0.1) * g), gh = Double(b0.2 + (cur.high - b0.2) * g)
+                        y = gl * lo + gm * (x - lo - hi) + gh * hi
+                    }
+                    if cur.highPassHz > 0 { y = Self.run(h, &hs, y) }
+                    var o = Float(y) * (d0 + (d1 - d0) * g) * (t0 + (trim - t0) * g)
                     if echoOn, channel < echo.count {
                         let r = at - delay
                         let e = echo[channel][r < 0 ? r + size : r]
@@ -265,11 +278,68 @@ final class EQProcessor {
                     p[i] = o
                     i += ch
                 }
-                bassStates[channel] = st; hpStates[channel] = hs
+                if !(xs[1].y1.isFinite && xs[3].y1.isFinite && hs.y1.isFinite) { broken = true }
+                xStates[channel] = xs; hpStates[channel] = hs
                 if echoOn { echoAt = at }
             }
         }
         if echoOn { echoEnergy = energy / Float(max(1, frames * channels)) }
+    }
+
+    @inline(__always) private static func run(_ k: Coef, _ s: inout State, _ x: Double) -> Double {
+        let y = k.b0 * x + k.b1 * s.x1 + k.b2 * s.x2 - k.a1 * s.y1 - k.a2 * s.y2
+        s.x2 = s.x1; s.x1 = x; s.y2 = s.y1; s.y1 = y
+        return y
+    }
+
+    private static func lowPass(hz: Double, rate: Double) -> Coef {
+        let w = 2 * Double.pi * min(hz, rate * 0.45) / rate, cw = cos(w), alpha = sin(w) / (2 * 0.70710678)
+        let a0 = 1 + alpha
+        return Coef(b0: (1 - cw) / 2 / a0, b1: (1 - cw) / a0, b2: (1 - cw) / 2 / a0, a1: -2 * cw / a0, a2: (1 - alpha) / a0)
+    }
+
+    /// Every filter and the echo back to silence.
+    private func resetFilters() {
+        for c in states.indices { for b in states[c].indices { states[c][b] = State() } }
+        for c in xStates.indices { for b in xStates[c].indices { xStates[c][b] = State() } }
+        for c in hpStates.indices { hpStates[c] = State() }
+        for c in echo.indices { for j in echo[c].indices { echo[c][j] = 0 } }
+        echoEnergy = 0
+    }
+
+    private static func zero(_ list: UnsafeMutablePointer<AudioBufferList>) {
+        for buf in UnsafeMutableAudioBufferListPointer(list) { if let raw = buf.mData { memset(raw, 0, Int(buf.mDataByteSize)) } }
+    }
+
+    /// How far the sound swings (the loudest sample away from the buffer's mean: a flat line, even at full scale, is
+    /// silence) and whether any sample is off the numbers.
+    private static func scan(_ list: UnsafeMutablePointer<AudioBufferList>) -> (Float, Bool) {
+        var m: Float = 0, bad = false
+        for buf in UnsafeMutableAudioBufferListPointer(list) {
+            guard let raw = buf.mData else { continue }
+            let p = raw.assumingMemoryBound(to: Float.self), n = Int(buf.mDataByteSize) / 4
+            guard n > 0 else { continue }
+            var sum: Float = 0
+            for i in 0..<n { let v = p[i]; if v.isFinite { sum += v } else { bad = true } }
+            if bad { continue }
+            let mean = sum / Float(n)
+            var lo = Float.greatestFiniteMagnitude, hi = -Float.greatestFiniteMagnitude
+            vDSP_minv(p, 1, &lo, vDSP_Length(n)); vDSP_maxv(p, 1, &hi, vDSP_Length(n))
+            m = max(m, max(hi - mean, mean - lo))
+        }
+        return (m, bad)
+    }
+
+    /// The loudest sample of the buffers.
+    private static func peak(_ list: UnsafeMutablePointer<AudioBufferList>) -> Float {
+        var m: Float = 0
+        for buf in UnsafeMutableAudioBufferListPointer(list) {
+            guard let raw = buf.mData else { continue }
+            var v: Float = 0
+            vDSP_maxmgv(raw.assumingMemoryBound(to: Float.self), 1, &v, vDSP_Length(Int(buf.mDataByteSize) / 4))
+            m = max(m, v)
+        }
+        return m
     }
 
     private static func highPass(hz: Double, rate: Double) -> Coef {
@@ -277,15 +347,6 @@ final class EQProcessor {
         let w = 2 * Double.pi * min(hz, rate * 0.45) / rate, cw = cos(w), alpha = sin(w) / (2 * 0.707)
         let a0 = 1 + alpha
         return Coef(b0: (1 + cw) / 2 / a0, b1: -(1 + cw) / a0, b2: (1 + cw) / 2 / a0, a1: -2 * cw / a0, a2: (1 - alpha) / a0)
-    }
-
-    private static func shelf(db: Double, rate: Double) -> Coef {
-        if db == 0 { return Coef() }
-        let a = pow(10, db / 40), w = 2 * Double.pi * 180 / rate, cw = cos(w)
-        let sa = 2 * sqrt(a) * sin(w) / 2 * sqrt(2.0)
-        let a0 = (a + 1) + (a - 1) * cw + sa
-        return Coef(b0: a * ((a + 1) - (a - 1) * cw + sa) / a0, b1: 2 * a * ((a - 1) - (a + 1) * cw) / a0,
-                    b2: a * ((a + 1) - (a - 1) * cw - sa) / a0, a1: -2 * ((a - 1) + (a + 1) * cw) / a0, a2: ((a + 1) + (a - 1) * cw - sa) / a0)
     }
 
     /// RBJ cookbook filters at the five points.

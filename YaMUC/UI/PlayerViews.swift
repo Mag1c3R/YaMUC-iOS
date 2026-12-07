@@ -557,6 +557,10 @@ private struct SeekBar: View {
     let onScrub: (Double) -> Void
     let onDone: () -> Void
     @State private var touching = false
+    /// Where the bar stood when the finger came down, and whether the finger has moved since.
+    @State private var dragFrom: Double?
+    @State private var moved = false
+    private var v0: Double { min(1, max(0, value)) }
 
     var body: some View {
         VStack(spacing: 6) {
@@ -584,10 +588,17 @@ private struct SeekBar: View {
                 .offset(x: pad)
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
+                // The bar is dragged, not pointed at: it moves from where it was by as much as the finger moves
+                // (the whole width is the whole track), and a touch alone seeks nowhere.
                 .gesture(DragGesture(minimumDistance: 0)
-                    // Under the finger the line spans the whole width.
-                    .onChanged { v in touching = true; onScrub(min(1, max(0, v.location.x / g.size.width))) }
-                    .onEnded { _ in touching = false; onDone() })
+                    .onChanged { v in
+                        if dragFrom == nil { dragFrom = v0; touching = true }
+                        let dx = v.translation.width
+                        if !moved && abs(dx) < 4 { return }
+                        moved = true
+                        onScrub(min(1, max(0, (dragFrom ?? v0) + dx / g.size.width)))
+                    }
+                    .onEnded { _ in touching = false; dragFrom = nil; moved = false; onDone() })
             }
             .frame(height: 22)
             HStack {

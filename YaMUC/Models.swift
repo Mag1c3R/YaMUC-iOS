@@ -15,6 +15,7 @@ extension Dictionary where Key == String, Value == Any {
     func objects(_ k: String) -> [JSON] { (self[k] as? [Any])?.compactMap { $0 as? JSON } ?? [] }
     func int(_ k: String) -> Int { (self[k] as? NSNumber)?.intValue ?? Int(str(k) ?? "") ?? 0 }
     func int64(_ k: String) -> Int64 { (self[k] as? NSNumber)?.int64Value ?? Int64(str(k) ?? "") ?? 0 }
+    func double(_ k: String) -> Double? { (self[k] as? NSNumber)?.doubleValue }
     func bool(_ k: String, _ fallback: Bool = false) -> Bool { (self[k] as? NSNumber)?.boolValue ?? fallback }
     func id(_ k: String = "id") -> String? { str(k).flatMap { isID($0) ? $0 : nil } }
 }
@@ -36,6 +37,11 @@ struct Track: Identifiable, Hashable, Codable {
     /// The mod can play it from its base.
     var inBase: Bool = false
     var explicit: Bool = false
+    /// Loudness from Yandex (r128): integrated, LUFS, and the true peak, dBTP.
+    var lufs: Double? = nil
+    var peakDb: Double? = nil
+    /// Where Yandex says the track starts to fade out, seconds.
+    var fadeOut: Double? = nil
 
     var fullTitle: String { (version ?? "").isEmpty ? title : "\(title) (\(version!))" }
     var artistLine: String { let s = artists.map(\.name).joined(separator: ", "); return s.isEmpty ? "Неизвестный исполнитель" : s }
