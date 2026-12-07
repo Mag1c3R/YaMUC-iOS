@@ -91,8 +91,27 @@ struct Features {
     var steady = false
     /// How loud the piece is before `bodyStart`, dB against its loud parts (−10 dB or less: a quiet intro).
     var introDb = 0.0
+    /// From `heardFrom` seconds on the track: the notes (12 a second, see `Listen.chroma`) and how sure the
+    /// classifier is of a voice (one a second, see `Listen.voice`).
+    var heardFrom = 0.0
+    var chroma: [Float] = []
+    var voice: [Float] = []
 
     var hasGrid: Bool { beat > 0 }
+    /// The notes of `a`…`b` seconds on the track, summed; nil outside what was heard.
+    func notes(_ a: Double, _ b: Double) -> [Float]? {
+        let n = chroma.count / 12
+        let i = max(0, Int((a - heardFrom).rounded(.down))), j = min(n, Int((b - heardFrom).rounded(.up)))
+        guard j - i >= 2 else { return nil }
+        var c = [Float](repeating: 0, count: 12)
+        for s in i..<j { for p in 0..<12 { c[p] += chroma[s * 12 + p] } }
+        return c
+    }
+    /// A voice is heard at `t` seconds on the track (false where nothing was heard).
+    func voiced(_ t: Double) -> Bool {
+        let i = Int((t - heardFrom).rounded(.down))
+        return voice.indices.contains(i) && voice[i] >= 0.5
+    }
     func nearestBar(_ t: Double) -> Double { hasGrid ? downbeat + ((t - downbeat) / (beat * 4)).rounded() * beat * 4 : t }
     func barAtOrAfter(_ t: Double) -> Double { hasGrid ? downbeat + ceil((t - downbeat - 0.03) / (beat * 4)) * beat * 4 : t }
     func beatAtOrAfter(_ t: Double) -> Double { hasGrid ? downbeat + ceil((t - downbeat - 0.03) / beat) * beat : t }
@@ -146,15 +165,24 @@ enum Analyzer {
         reader.timeRange = CMTimeRange(start: CMTime(seconds: start, preferredTimescale: 1000), end: CMTime(seconds: to, preferredTimescale: 1000))
         guard reader.startReading() else { return nil }
         var env = Envelope(rate: rate, start: start)
+        var pcm: [Float] = []
+        pcm.reserveCapacity(Int((to - start) * rate) + 1)
         while let buffer = out.copyNextSampleBuffer() {
             guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
             var length = 0
             var pointer: UnsafeMutablePointer<CChar>?
             guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer) == noErr, let pointer else { continue }
-            pointer.withMemoryRebound(to: Float.self, capacity: length / 4) { p in for i in 0..<(length / 4) { env.add(p[i]) } }
+            pointer.withMemoryRebound(to: Float.self, capacity: length / 4) { p in
+                for i in 0..<(length / 4) { env.add(p[i]) }
+                pcm.append(contentsOf: UnsafeBufferPointer(start: p, count: length / 4))
+            }
         }
         guard env.all.count > 200 else { return nil }
-        return env.features(ending: ending)
+        var f = env.features(ending: ending)
+        f.heardFrom = start
+        f.chroma = Listen.chroma(pcm, rate: rate)
+        f.voice = Listen.voice(pcm, rate: rate)
+        return f
     }
 
     /// Per-hop loudness of the whole sound and of the bass (below ~150 Hz).

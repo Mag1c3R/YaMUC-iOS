@@ -769,26 +769,87 @@ final class Player {
         let drop = max(first, inn.map { $0.hasGrid ? $0.nearestBar($0.bodyStart) : $0.bodyStart } ?? first)
         let intro = drop - first
         let quietIntro = intro > 2 && (inn?.introDb ?? 0) <= -9
-        let style: MixStyle, start: Double, inAt: Double, end: Double
+        // A layout: where the mix starts, where the next track comes in, where it ends, and where it is cued.
+        struct Layout { var style: MixStyle; var start: Double; var inAt: Double; var end: Double; var nextStart: Double }
+        func layout(_ style: MixStyle, lead: Double, tail: Double, under: Bool) -> Layout {
+            let start: Double, inAt: Double, end: Double
+            if style == .blend {
+                start = max(earliest, swap - lead * bar); inAt = start
+                end = min(swap + tail * bar, d - 0.3)
+            } else {
+                // With the tempo to ride, the mix takes at least 4 bars (8 without an intro), for the glide.
+                if under { start = max(earliest, swap - min(8, max(matched ? 4 : 1, (intro / bar).rounded(.down))) * bar) }
+                else if matched { start = max(earliest, swap - 8 * bar) }
+                else { start = swap - bar }
+                inAt = under ? start : swap - 0.3
+                end = min(swap + 2.5, d - 0.3)
+            }
+            var nextStart = drop - (swap - inAt) * Double(rate)
+            if nextStart < 0 {
+                let nbar = (inn?.beat ?? 0) > 0 ? inn!.beat * 4 : bar * Double(rate)
+                nextStart = aligned ? nextStart + ceil(-nextStart / nbar) * nbar : 0
+            }
+            return Layout(style: style, start: start, inAt: inAt, end: end, nextStart: nextStart)
+        }
+        // Where the next track is when this one is at `p` (its drop is on the swap).
+        func inTime(_ l: Layout, _ p: Double) -> Double {
+            p < swap ? l.nextStart + (p - l.inAt) * Double(rate) : drop + (p - swap)
+        }
+        // How long both voices sound together before and after the swap. After an echo's swap only its echo is left.
+        func voices(_ l: Layout) -> (before: Double, after: Double) {
+            guard let out, let inn, !out.voice.isEmpty, !inn.voice.isEmpty else { return (0, 0) }
+            var before = 0.0, after = 0.0
+            var p = max(l.inAt, l.start)
+            while p < (l.style == .echo ? swap : l.end) {
+                if out.voiced(p) && inn.voiced(inTime(l, p)) { if p < swap { before += 0.5 } else { after += 0.5 } }
+                p += 0.5
+            }
+            return (before, after)
+        }
+        // How well the notes of what plays together go together (nil: one of them is drums or noise, or unheard).
+        func harmony(_ l: Layout) -> Double? {
+            let from = max(l.inAt, l.start), to = l.style == .echo ? swap : min(l.end, swap + 2 * bar)
+            guard to - from >= 2, let a = out?.notes(from, to), let b = inn?.notes(inTime(l, from), inTime(l, to)) else { return nil }
+            return Listen.harmony(a, b)
+        }
+        // A DJ keeps a long blend for tracks whose keys go together and whose voices don't overlap: clashing notes
+        // get the short way (the echo, the next track on the swap); a voice over a voice gets a shorter lead and
+        // tail, the echo if even 2 bars clash.
+        var why = ""
+        var l: Layout
         if aligned {
             let leadBars = min(8, max(4, (intro / (bar * Double(rate))).rounded(.down)))
-            style = .blend
-            start = max(earliest, swap - leadBars * bar); inAt = start
-            end = min(swap + 4 * bar, d - 0.3)
+            l = layout(.blend, lead: leadBars, tail: 4, under: true)
+            if let h = harmony(l), h < 0.15 {
+                why = String(format: "keys clash (%.2f)", h)
+                l = layout(.echo, lead: 0, tail: 0, under: false)
+            } else {
+                if let h = harmony(l), h < 0.3 { l = layout(.blend, lead: min(leadBars, 4), tail: 2, under: true); why = String(format: "keys apart (%.2f)", h) }
+                var v = voices(l)
+                let alone = v
+                for lead in [4.0, 2.0] where v.before > 1 && (l.inAt < swap - lead * bar - 0.01) {
+                    l = layout(.blend, lead: lead, tail: (l.end - swap) / bar, under: true); v = voices(l)
+                }
+                if v.after > 1 { l = layout(.blend, lead: (swap - l.start) / bar, tail: 1, under: true); v = voices(l) }
+                if v.before > 1 { why = "voices"; l = layout(.echo, lead: 0, tail: 0, under: false) }
+                else if v != alone { why += why.isEmpty ? "voices" : ", voices" }
+            }
         } else {
-            style = .echo
-            // With the tempo to ride, the mix takes at least 4 bars (8 without an intro), for the glide.
-            if quietIntro { start = max(earliest, swap - min(8, max(matched ? 4 : 1, (intro / bar).rounded(.down))) * bar) }
-            else if matched { start = max(earliest, swap - 8 * bar) }
-            else { start = swap - bar }
-            inAt = quietIntro ? start : swap - 0.3
-            end = min(swap + 2.5, d - 0.3)
+            l = layout(.echo, lead: 0, tail: 0, under: quietIntro)
+            if quietIntro {
+                if let h = harmony(l), h < 0.15 { why = String(format: "keys clash (%.2f)", h); l = layout(.echo, lead: 0, tail: 0, under: false) }
+                else if voices(l).before > 1 { why = "voices"; l = layout(.echo, lead: 0, tail: 0, under: false) }
+            }
         }
-        var nextStart = drop - (swap - inAt) * Double(rate)
-        if nextStart < 0 {
-            let nbar = (inn?.beat ?? 0) > 0 ? inn!.beat * 4 : bar * Double(rate)
-            nextStart = aligned ? nextStart + ceil(-nextStart / nbar) * nbar : 0
+        let style = l.style, start = l.start, inAt = l.inAt, end = l.end, nextStart = l.nextStart
+        let keys = "\(out?.notes(swap - 30, swap).map(Listen.key) ?? "?")→\(inn?.notes(drop, drop + 30).map(Listen.key) ?? "?")"
+        let h = harmony(l).map { String(format: "%.2f", $0) } ?? "-"
+        let v = voices(l)
+        func share(_ f: Features?) -> String {
+            guard let f, !f.voice.isEmpty else { return "-" }
+            return "\(f.voice.filter { $0 >= 0.5 }.count * 100 / f.voice.count)%"
         }
+        NSLog("YMUC automix listen: %@", "keys \(keys) harmony \(h) voice \(share(out))/\(share(inn)) together \(v.before)+\(v.after) s\(why.isEmpty ? "" : " — " + why)")
         NSLog("YMUC automix plan: %@", "\(cur)→\(next) \(style) mix \(Int(start))-\(Int(end)) swap \(String(format: "%.2f", swap)) next from \(String(format: "%.2f", nextStart)) plays at \(String(format: "%.2f", inAt)) drop \(String(format: "%.2f", drop)) ratio \(String(format: "%.3f", ratio)) speeds out \(String(format: "%.3f", outSpeed)) in \(String(format: "%.3f", rate))→1 bpm \(out?.bpm ?? 0)/\(inn?.bpm ?? 0) steady \(out?.steady ?? false)/\(inn?.steady ?? false)")
         return MixPlan(current: cur, next: next, kind: .automix, duration: d, start: start, swap: swap, end: end, nextStart: nextStart, inAt: inAt,
                        rate: rate, beat: beat, aligned: aligned, style: style, outSpeed: outSpeed)

@@ -60,9 +60,9 @@ struct SettingsScreen: View {
             Section("О приложении") {
                 Line(title: "Создатель", subtitle: "Mag1c3R")
                 Line(title: "Обратная связь", subtitle: "Telegram @Mag1c3R", action: "Написать") { openURL(URL(string: "https://t.me/Mag1c3R")!) }
-                Line(title: "База антицензуры", subtitle: "Собрана на основе FckCensorData (Hazzz895) и FkCensorData (fcensor-data)")
                 Line(title: "Версия \(app.updates.current)", subtitle: updateNote ?? "Новые версии — в GitHub-релизах YaMUC",
                      action: app.updates.checking ? "…" : "Проверить") { Task { updateNote = await app.updates.check(manual: true) } }
+                Line(title: "Что нового", subtitle: "Изменения по версиям", action: "Открыть") { navigate(.whatsNew) }
                 Line(title: "Лицензии открытого кода", subtitle: "Уведомления сторонних компонентов", action: "Показать") { licenses = true }
             }
             Section { Text("Не связан с Яндексом.").font(.footnote).foregroundStyle(Theme.muted) }
@@ -76,7 +76,7 @@ struct SettingsScreen: View {
         .alert("Лицензии открытого кода", isPresented: $licenses) {
             Button("Закрыть", role: .cancel) {}
         } message: {
-            Text("Восстановление треков основано на FckCensor — Copyright (c) Hazzz895, лицензия MIT.\n\nТексты песен для треков из базы — LRCLIB (lrclib.net).")
+            Text("Восстановление треков основано на FckCensor — Copyright (c) Hazzz895, лицензия MIT.\n\nБаза антицензуры собрана на основе FckCensorData (Hazzz895) и FkCensorData (fcensor-data).\n\nТексты песен для треков из базы — LRCLIB (lrclib.net).")
         }
     }
 }

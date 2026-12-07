@@ -212,17 +212,24 @@ struct FullPlayer: View {
                 ZStack {
                     switch pane {
                     case .cover:
-                        CoverView(uri: t.coverUri, size: min(UIScreen.main.bounds.width - 48, 360), radius: 14)
-                            .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("fullPlayer")) } action: { coverFrame = $0 }
-                            .opacity(hideCover ? 0 : 1)
-                            .shadow(color: .black.opacity(0.6), radius: 24, y: 12)
-                            .scaleEffect(p.playing ? 1 : 0.88)
-                            .animation(.spring(response: 0.5, dampingFraction: 0.65), value: p.playing)
-                            .beatPulse(0.01)
-                            .id(t.id)
-                            .transition(nextShown != nil ? .opacity : .asymmetric(insertion: .move(edge: p.direction > 0 ? .trailing : .leading).combined(with: .opacity), removal: .opacity))
+                        DissolvingCover(id: t.id, uri: t.coverUri, size: min(UIScreen.main.bounds.width - 48, 360), slow: mixing)
+                        .onGeometryChange(for: CGRect.self) { $0.frame(in: .named("fullPlayer")) } action: { coverFrame = $0 }
+                        .opacity(hideCover ? 0 : 1)
+                        // On pause the cover steps back the way Apple Music's does: quickly, without a bounce, its
+                        // shadow lifting; on play it springs out again past its size and settles.
+                        .shadow(color: .black.opacity(p.playing ? 0.6 : 0.35), radius: p.playing ? 24 : 12, y: p.playing ? 12 : 6)
+                        .scaleEffect(p.playing ? 1 : 0.76)
+                        .animation(p.playing ? .spring(response: 0.5, dampingFraction: 0.58) : .spring(response: 0.32, dampingFraction: 0.92), value: p.playing)
+                        .beatPulse(0.01)
                     case .lyrics: LyricsView(track: t).padding(.horizontal, 20)
                     case .queue: QueueView()
+                    }
+                }
+                // The covers next to this one are fetched beforehand, so that a skip or a mix shows them at once.
+                .task(id: upNext?.next.id) { if let u = coverURL(upNext?.next.coverUri, 600) { _ = await ImageMemory.load(u) } }
+                .task(id: p.index) {
+                    for i in [p.index + 1, p.index - 1] where p.queue.indices.contains(i) {
+                        if let u = coverURL(p.queue[i].coverUri, 600) { _ = await ImageMemory.load(u) }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -253,26 +260,18 @@ struct FullPlayer: View {
                 .animation(.easeInOut(duration: 0.6), value: t.id)
 
                 VStack(spacing: 2) {
-                    // While the tracks are being mixed the bar is tinted from yellow to red (not before): on the old
-                    // track from where the mix starts to its very end, on the new one from its start to where the mix ends.
-                    let zone: ClosedRange<Double>? = {
-                        guard let m = mix, m.phase == .mixing, duration > 0 else { return nil }
-                        let a = nextShown != nil ? 0 : min(1, max(0, m.start / duration))
-                        let b = nextShown != nil ? min(1, max(0, m.nextEnd / duration)) : 1
-                        return a < b ? a...b : nil
+                    // While the tracks are being mixed the transition's name shows under the bar, between the times.
+                    let badge: String? = {
+                        guard let m = mix, m.phase == .mixing else { return nil }
+                        return m.kind == .automix ? "Автомикс" : "Кроссфейд"
                     }()
-                    SeekBar(value: duration > 0 ? (scrubbing ?? position) / duration : 0, zone: zone) { f in
+                    SeekBar(value: duration > 0 ? (scrubbing ?? position) / duration : 0, badge: badge,
+                            elapsed: formatDuration(Int64((scrubbing ?? position) * 1000)), total: formatDuration(Int64(duration * 1000))) { f in
                         if !mixing { scrubbing = f * duration }
                     } onDone: {
                         if let s = scrubbing { p.seek(s) }
                         scrubbing = nil
                     }
-                    HStack {
-                        Text(formatDuration(Int64((scrubbing ?? position) * 1000))).font(.caption.monospacedDigit())
-                        Spacer()
-                        Text(formatDuration(Int64(duration * 1000))).font(.caption.monospacedDigit())
-                    }
-                    .foregroundStyle(Theme.muted)
                 }
                 .padding(.horizontal, 24).padding(.top, 8)
 
@@ -283,16 +282,12 @@ struct FullPlayer: View {
                     Spacer()
                     Button { p.toggle() } label: {
                         ZStack {
-                            MixRing(progress: mixing ? mix?.progress : nil)
                             // The button pulses a little on each beat, together with the cover.
                             ZStack {
                                 Circle().fill(Theme.accent).frame(width: 72, height: 72)
                                 if p.buffering && !p.playing { ProgressView().tint(.black) }
                                 else { Image(systemName: p.playing ? "pause.fill" : "play.fill").font(.system(size: 30)).foregroundStyle(.black).contentTransition(.symbolEffect(.replace)) }
                             }
-                            // While tracks are being mixed the button steps back, and the ring runs around it.
-                            .scaleEffect(mixing ? 0.8 : 1)
-                            .animation(.spring(response: 0.5, dampingFraction: 0.75), value: mixing)
                             .beatPulse(0.03)
                         }
                     }
@@ -333,8 +328,9 @@ struct FullPlayer: View {
             .background {
                 ZStack {
                     Theme.background
-                    CoverView(uri: t.coverUri, size: 600).blur(radius: 80).opacity(0.45).allowsHitTesting(false)
-                    LinearGradient(colors: [.clear, Theme.background.opacity(0.9)], startPoint: .top, endPoint: .bottom)
+                    // The whole screen takes the cover's colours, and goes over to the next cover's smoothly.
+                    CoverBackdrop(uri: t.coverUri, slow: nextShown != nil).allowsHitTesting(false)
+                    LinearGradient(colors: [.clear, Theme.background.opacity(0.6)], startPoint: .top, endPoint: .bottom)
                 }
                 .ignoresSafeArea()
             }
@@ -546,72 +542,167 @@ private struct QueueRow: View {
     }
 }
 
-private let mixPink = Color(red: 1, green: 0.37, blue: 0.64)
-private let mixRed = Color(red: 1, green: 0.23, blue: 0.23)
+/// The deeper yellow the mix line starts from, toward the app's own.
+private let mixGold = Color(red: 1, green: 0.62, blue: 0.04)
 
 /// The player's seek bar, drawn by hand: thin, grows under the finger, the part mixed with the neighbour tinted.
+/// The progress bar, the way Apple Music's goes: a thin line without a knob; under the finger it swells (taller,
+/// out to the edges), and its times brighten and step down with it.
 private struct SeekBar: View {
     let value: Double
-    var zone: ClosedRange<Double>?
+    /// Shown between the times while tracks are being mixed (the transition's name).
+    var badge: String?
+    let elapsed: String
+    let total: String
     let onScrub: (Double) -> Void
     let onDone: () -> Void
     @State private var touching = false
 
     var body: some View {
-        GeometryReader { g in
-            let pad = 9.0, w = g.size.width - 2 * pad
-            let line = touching ? 8.0 : 4.0, thumb = touching ? 18.0 : 12.0
-            let x = pad + w * min(1, max(0, value))
-            ZStack(alignment: .leading) {
-                Capsule().fill(.white.opacity(0.18)).frame(width: w, height: line).offset(x: pad)
-                if let zone {
-                    let z0 = pad + w * zone.lowerBound, z1 = pad + w * zone.upperBound
-                    Capsule().fill(LinearGradient(colors: [Theme.accent, mixRed], startPoint: .leading, endPoint: .trailing))
-                        .frame(width: z1 - z0, height: line).offset(x: z0).opacity(0.45)
+        VStack(spacing: 6) {
+            GeometryReader { g in
+                let pad = touching ? 0.0 : 9.0, w = g.size.width - 2 * pad
+                let line = touching ? 16.0 : 7.0
+                let v = min(1, max(0, value))
+                ZStack(alignment: .leading) {
+                    Rectangle().fill(.white.opacity(touching ? 0.24 : 0.16))
+                    Rectangle().fill(Theme.accent.opacity(touching ? 1 : 0.88)).frame(width: w * v)
                 }
-                Capsule().fill(Theme.accent).frame(width: max(line, x - pad), height: line).offset(x: pad)
-                if let zone, x > pad + w * zone.lowerBound {
-                    let z0 = pad + w * zone.lowerBound, z1 = pad + w * zone.upperBound
-                    Capsule().fill(LinearGradient(colors: [Theme.accent, mixRed], startPoint: .leading, endPoint: .trailing))
-                        .frame(width: z1 - z0, height: line)
-                        .mask(alignment: .leading) { Rectangle().frame(width: min(x, z1) - z0) }
-                        .offset(x: z0)
+                // The played part ends square; the line's own ends are round.
+                .frame(width: w, height: line)
+                .clipShape(Capsule())
+                // While tracks are being mixed the line glows, breathing.
+                .background {
+                    if badge != nil {
+                        Capsule().fill(Theme.accent).frame(width: max(line, w * v), height: line)
+                            .frame(width: w, alignment: .leading)
+                            .blur(radius: 7)
+                            .phaseAnimator([0.35, 0.8]) { glow, a in glow.opacity(a) } animation: { _ in .easeInOut(duration: 1.2) }
+                            .transition(.opacity)
+                    }
                 }
-                Circle().fill(.white).frame(width: thumb, height: thumb).shadow(color: .black.opacity(0.3), radius: 1, y: 1)
-                    .offset(x: x - thumb / 2)
+                .offset(x: pad)
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0)
+                    // Under the finger the line spans the whole width.
+                    .onChanged { v in touching = true; onScrub(min(1, max(0, v.location.x / g.size.width))) }
+                    .onEnded { _ in touching = false; onDone() })
             }
-            .frame(maxHeight: .infinity)
-            .animation(.easeInOut(duration: 0.6), value: zone == nil)
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0)
-                .onChanged { v in touching = true; onScrub(min(1, max(0, (v.location.x - pad) / w))) }
-                .onEnded { _ in touching = false; onDone() })
-            .animation(.easeOut(duration: 0.15), value: touching)
+            .frame(height: 22)
+            HStack {
+                Text(elapsed)
+                Spacer()
+                Text(total)
+            }
+            .font(.caption.monospacedDigit().weight(touching ? .semibold : .regular))
+            .foregroundStyle(touching ? Color.white : Theme.muted)
+            .overlay {
+                if let badge {
+                    Shimmer(text: badge).transition(.opacity.combined(with: .scale(scale: 0.85)))
+                }
+            }
+            .animation(.easeInOut(duration: 0.5), value: badge)
+            .padding(.horizontal, touching ? 0 : 9)
+            .offset(y: touching ? 3 : 0)
         }
-        .frame(height: 32)
+        .animation(.spring(response: 0.35, dampingFraction: 0.72), value: touching)
+        .sensoryFeedback(.impact(weight: .light), trigger: touching)
         .accessibilityElement()
         .accessibilityLabel("Перемотка")
-        .accessibilityValue("\(Int(value * 100)) %")
+        .accessibilityValue("\(elapsed) из \(total)")
     }
 }
 
-/// While tracks are being mixed a yellow-to-pink ring fills around the play button.
-private struct MixRing: View {
-    let progress: Double?
+/// The transition's name under the bar: dim, with a brightness running through it letter by letter, left to
+/// right, again and again (like Apple Music's «Микширование»).
+private struct Shimmer: View {
+    let text: String
+    var body: some View {
+        TimelineView(.animation) { ctx in
+            let period = 2.2
+            let p = ctx.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: period) / period * 2 - 0.5
+            Text(text).font(.caption.weight(.semibold)).foregroundStyle(Theme.accent.opacity(0.35))
+                .overlay {
+                    Text(text).font(.caption.weight(.semibold)).foregroundStyle(Theme.accent)
+                        .mask(LinearGradient(colors: [.clear, .black, .black, .clear],
+                                             startPoint: UnitPoint(x: p - 0.55, y: 0.5), endPoint: UnitPoint(x: p + 0.55, y: 0.5)))
+                }
+        }
+    }
+}
+
+/// The player's cover. A new one comes in the way Apple Music's does: it is added onto the old one (plus-lighter), so
+/// its bright parts show first through the old one's dark ones, and only then does the old one go. Over black, inside
+/// one group, a cover at full strength is just itself.
+private struct DissolvingCover: View {
+    let id: String
+    let uri: String?
+    let size: CGFloat
+    /// During an automix the change is slow, as long as the swap of the music; a skip is almost at once, as in Apple Music.
+    let slow: Bool
+
+    private struct Layer: Identifiable {
+        let id = UUID()
+        let track: String
+        let uri: String?
+        var strength: Double
+    }
+    @State private var layers: [Layer] = []
+
     var body: some View {
         ZStack {
-            Circle().stroke(.white.opacity(0.14), lineWidth: 3)
-            Circle().trim(from: 0, to: progress ?? 0)
-                .stroke(AngularGradient(colors: [Theme.accent, mixPink, mixRed, Theme.accent], center: .center), style: StrokeStyle(lineWidth: 3, lineCap: .round))
-                .rotationEffect(.degrees(-90))
-            // A white dot leads the ring.
-            Circle().fill(.white).frame(width: 7, height: 7)
-                .frame(width: 86, height: 86, alignment: .top).offset(y: -2)
-                .rotationEffect(.degrees(360 * (progress ?? 0)))
+            RoundedRectangle(cornerRadius: 14, style: .continuous).fill(.black)
+            ForEach(layers.isEmpty ? [Layer(track: id, uri: uri, strength: 1)] : layers) { l in
+                CoverView(uri: l.uri, size: size, radius: 14)
+                    .opacity(l.strength)
+                    .blendMode(.plusLighter)
+            }
         }
-        .frame(width: 86, height: 86)
-        .opacity(progress == nil ? 0 : 1)
-        .animation(.easeInOut(duration: 0.4), value: progress == nil)
+        .frame(width: size, height: size)
+        .compositingGroup()
+        .onAppear { if layers.isEmpty { layers = [Layer(track: id, uri: uri, strength: 1)] } }
+        .onChange(of: id) {
+            let leaving = Set(layers.map(\.id))
+            layers.append(Layer(track: id, uri: uri, strength: 0))
+            let last = layers.count - 1
+            withAnimation(.easeInOut(duration: slow ? 1.1 : 0.12)) { layers[last].strength = 1 }
+            withAnimation(.easeInOut(duration: slow ? 1.0 : 0.15).delay(slow ? 0.7 : 0.05)) {
+                for i in layers.indices where leaving.contains(layers[i].id) { layers[i].strength = 0 }
+            } completion: {
+                layers.removeAll { leaving.contains($0.id) }
+            }
+        }
+    }
+}
+
+/// The cover, blurred over the whole screen; a new one fades in over the old.
+private struct CoverBackdrop: View {
+    let uri: String?
+    let slow: Bool
+    private struct Layer: Identifiable {
+        let id = UUID()
+        let uri: String?
+        var shown: Double
+    }
+    @State private var layers: [Layer] = []
+
+    var body: some View {
+        ZStack {
+            ForEach(layers.isEmpty ? [Layer(uri: uri, shown: 1)] : layers) { l in
+                CoverView(uri: l.uri, size: 600, radius: 0).blur(radius: 80).opacity(l.shown)
+            }
+        }
+        .saturation(1.3).brightness(-0.08).opacity(0.6)
+        .onAppear { if layers.isEmpty { layers = [Layer(uri: uri, shown: 1)] } }
+        .onChange(of: uri) {
+            let leaving = Set(layers.map(\.id))
+            layers.append(Layer(uri: uri, shown: 0))
+            let last = layers.count - 1
+            withAnimation(.easeInOut(duration: slow ? 1.4 : 0.45)) { layers[last].shown = 1 } completion: {
+                layers.removeAll { leaving.contains($0.id) }
+            }
+        }
     }
 }
 
@@ -640,14 +731,14 @@ private struct UpNextCard: View {
                     Text(mix.next.fullTitle).font(.subheadline.weight(.semibold)).lineLimit(1)
                 }
                 Spacer(minLength: 0)
-                Image(systemName: "waveform").foregroundStyle(mix.phase == .mixing ? mixPink : .white.opacity(0.5))
+                Image(systemName: "waveform").foregroundStyle(mix.phase == .mixing ? Theme.accent : .white.opacity(0.5))
             }
             .padding(.horizontal, 10).padding(.vertical, 8)
             .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14))
             .overlay(alignment: .bottomLeading) {
                 if mix.phase == .mixing {
                     GeometryReader { g in
-                        LinearGradient(colors: [Theme.accent, mixPink], startPoint: .leading, endPoint: .trailing)
+                        LinearGradient(colors: [mixGold, Theme.accent], startPoint: .leading, endPoint: .trailing)
                             .frame(width: g.size.width).frame(height: 2)
                             .mask(alignment: .leading) { Rectangle().frame(width: g.size.width * mix.progress) }
                             .frame(maxHeight: .infinity, alignment: .bottom)

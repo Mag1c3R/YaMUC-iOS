@@ -19,6 +19,7 @@ struct RouteView: View {
         case .settings: SettingsScreen()
         case .downloads: DownloadsScreen()
         case .equalizer: EqualizerScreen()
+        case .whatsNew: WhatsNewScreen()
         case .quality(let download): QualityScreen(download: download)
         }
     }
