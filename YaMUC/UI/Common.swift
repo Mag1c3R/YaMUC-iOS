@@ -1,0 +1,298 @@
+import SwiftUI
+
+enum Theme {
+    static let accent = Color(red: 1, green: 0.839, blue: 0.039)
+    static let background = Color(red: 0.055, green: 0.055, blue: 0.055)
+    static let muted = Color(white: 0.6)
+    static let card = Color(white: 0.11)
+    static let placeholder = Color(white: 0.14)
+}
+
+enum Route: Hashable {
+    case album(String), artist(String), artistTracks(String), playlist(String, String), likes, base, settings, downloads, equalizer, quality(download: Bool)
+}
+
+private struct NavigateKey: EnvironmentKey { static let defaultValue: (Route) -> Void = { _ in } }
+private struct LoginKey: EnvironmentKey { static let defaultValue: () -> Void = {} }
+extension EnvironmentValues {
+    /// Opens a screen in the current tab.
+    var navigate: (Route) -> Void { get { self[NavigateKey.self] } set { self[NavigateKey.self] = newValue } }
+    /// Opens Yandex ID sign-in.
+    var openLogin: () -> Void { get { self[LoginKey.self] } set { self[LoginKey.self] = newValue } }
+}
+
+// MARK: Loading
+enum Load<T> { case loading, failed(String), ready(T) }
+
+/// Runs load whenever key changes and shows a spinner, an error with «Повторить», or the content.
+struct Loader<T, Content: View>: View {
+    let key: AnyHashable
+    let load: () async throws -> T
+    @ViewBuilder let content: (T) -> Content
+    @State private var state: Load<T> = .loading
+    @State private var attempt = 0
+
+    init(_ key: AnyHashable, load: @escaping () async throws -> T, @ViewBuilder content: @escaping (T) -> Content) {
+        self.key = key; self.load = load; self.content = content
+    }
+
+    var body: some View {
+        Group {
+            switch state {
+            case .loading: ProgressView().tint(Theme.accent).frame(maxWidth: .infinity, maxHeight: .infinity).padding(.top, 40)
+            case .failed(let m): MessageView(icon: "icloud.slash", text: m, action: "Повторить") { attempt += 1 }
+            case .ready(let v): content(v)
+            }
+        }
+        .task(id: Pair(key, attempt)) {
+            state = .loading
+            do { let v = try await load(); if !Task.isCancelled { state = .ready(v) } }
+            catch { if !Task.isCancelled { state = .failed(error.localizedDescription) } }
+        }
+    }
+
+    private struct Pair: Hashable { let a: AnyHashable; let b: Int; init(_ a: AnyHashable, _ b: Int) { self.a = a; self.b = b } }
+}
+
+struct MessageView: View {
+    let icon: String
+    let text: String
+    var action: String?
+    var onAction: () -> Void = {}
+    var body: some View {
+        VStack(spacing: 14) {
+            Image(systemName: icon).font(.system(size: 40)).foregroundStyle(Theme.muted)
+            Text(text).multilineTextAlignment(.center).foregroundStyle(Theme.muted)
+            if let action { Button(action, action: onAction).buttonStyle(.borderedProminent).tint(Theme.accent).foregroundStyle(.black) }
+        }
+        .padding(32).frame(maxWidth: .infinity)
+    }
+}
+
+// MARK: Pieces
+struct CoverView: View {
+    let uri: String?
+    var size: CGFloat
+    var radius: CGFloat = 8
+    var round = false
+    var fallback = "music.note"
+    var body: some View {
+        CachedImage(url: coverURL(uri, size > 120 ? 600 : 200)) {
+            ZStack { Theme.placeholder; Image(systemName: fallback).font(.system(size: size / 3)).foregroundStyle(Color(white: 0.35)) }
+        }
+        .frame(width: size, height: size)
+        .clipShape(round ? AnyShape(Circle()) : AnyShape(RoundedRectangle(cornerRadius: radius, style: .continuous)))
+    }
+}
+
+/// Covers seen once stay in memory, so the same cover elsewhere (the player's flying cover, the mini
+/// player, a list) is there at once instead of showing a placeholder while it loads again.
+enum ImageMemory {
+    static let cache: NSCache<NSURL, UIImage> = { let c = NSCache<NSURL, UIImage>(); c.totalCostLimit = 48 << 20; return c }()
+    static func image(_ url: URL) -> UIImage? { cache.object(forKey: url as NSURL) }
+    static func load(_ url: URL) async -> UIImage? {
+        if let i = image(url) { return i }
+        guard let (data, _) = try? await URLSession.shared.data(from: url), let i = UIImage(data: data) else { return nil }
+        cache.setObject(i, forKey: url as NSURL, cost: data.count)
+        return i
+    }
+}
+
+struct CachedImage<Placeholder: View>: View {
+    let url: URL?
+    @ViewBuilder let placeholder: () -> Placeholder
+    @State private var loaded: (URL, UIImage)?
+
+    var body: some View {
+        let ready = url.flatMap { u in loaded?.0 == u ? loaded?.1 : ImageMemory.image(u) }
+        Group {
+            if let ready { Image(uiImage: ready).resizable().scaledToFill() } else { placeholder() }
+        }
+        .task(id: url) {
+            guard let url, ImageMemory.image(url) == nil, let i = await ImageMemory.load(url) else { return }
+            loaded = (url, i)
+        }
+    }
+}
+
+struct SectionTitle: View {
+    let text: String
+    var action: String?
+    var onAction: () -> Void = {}
+    var body: some View {
+        HStack {
+            Text(text).font(.title3.bold())
+            Spacer()
+            if let action { Button(action, action: onAction).foregroundStyle(Theme.accent) }
+        }
+        .padding(.horizontal, 16).padding(.top, 20).padding(.bottom, 6)
+    }
+}
+
+struct Badge: View {
+    let text: String
+    var filled = false
+    var body: some View {
+        Text(text).font(.system(size: 9, weight: .bold)).padding(.horizontal, 3).padding(.vertical, 1)
+            .foregroundStyle(filled ? .black : Theme.muted)
+            .background(filled ? Theme.accent : Color(white: 0.25), in: RoundedRectangle(cornerRadius: 3))
+    }
+}
+
+/// Little bars that move while the row's track plays.
+struct PlayingBars: View {
+    let playing: Bool
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 0.12, paused: !playing)) { ctx in
+            let t = ctx.date.timeIntervalSinceReferenceDate
+            HStack(alignment: .bottom, spacing: 2) {
+                ForEach(0..<3) { i in
+                    RoundedRectangle(cornerRadius: 1).fill(Theme.accent)
+                        .frame(width: 3, height: playing ? 4 + 10 * abs(sin(t * 5 + Double(i) * 1.7)) : 6)
+                }
+            }
+            .frame(width: 16, height: 16, alignment: .bottom)
+        }
+    }
+}
+
+struct TrackRow: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.navigate) private var navigate
+    let track: Track
+    var number: Int?
+    var showCover = true
+    let onPlay: () -> Void
+
+    var body: some View {
+        let isCurrent = app.player.current?.id == track.id
+        Button(action: onPlay) {
+            HStack(spacing: 12) {
+                if showCover {
+                    ZStack {
+                        CoverView(uri: track.coverUri, size: 48, radius: 6)
+                        if isCurrent { Color.black.opacity(0.45).clipShape(RoundedRectangle(cornerRadius: 6)); PlayingBars(playing: app.player.playing) }
+                    }.frame(width: 48, height: 48)
+                } else {
+                    ZStack {
+                        if isCurrent { PlayingBars(playing: app.player.playing) }
+                        else { Text(number.map(String.init) ?? "").foregroundStyle(Theme.muted).font(.subheadline.monospacedDigit()) }
+                    }.frame(width: 28)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(track.fullTitle).lineLimit(1).foregroundStyle(isCurrent ? Theme.accent : track.playable ? .white : Theme.muted)
+                    HStack(spacing: 4) {
+                        if track.explicit { Badge(text: "E") }
+                        if track.inBase { Badge(text: "UNC", filled: true) }
+                        Text(track.artistLine).lineLimit(1).font(.subheadline).foregroundStyle(Theme.muted)
+                    }
+                }
+                Spacer(minLength: 4)
+                DownloadMark(id: track.id)
+                Text(formatDuration(track.durationMs)).font(.caption.monospacedDigit()).foregroundStyle(Theme.muted)
+                Menu { TrackMenu(track: track) } label: {
+                    Image(systemName: "ellipsis").foregroundStyle(Theme.muted).frame(width: 30, height: 40).contentShape(Rectangle())
+                }
+            }
+            .padding(.horizontal, 16).padding(.vertical, 6)
+            .contentShape(Rectangle())
+            .opacity(track.playable ? 1 : 0.55)
+        }
+        .buttonStyle(PressStyle())
+        .disabled(!track.playable)
+        .contextMenu { TrackMenu(track: track) }
+    }
+}
+
+struct TrackMenu: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.navigate) private var navigate
+    let track: Track
+    var body: some View {
+        let liked = app.likes.contains(track.id)
+        if track.playable {
+            Button { app.player.playNext(track) } label: { Label("Играть следующим", systemImage: "text.line.first.and.arrowtriangle.forward") }
+            Button { app.player.addToQueue(track) } label: { Label("В конец очереди", systemImage: "text.append") }
+        }
+        if track.playable {
+            if app.store.isDownloaded(track.id) {
+                Button(role: .destructive) { app.store.remove(track.id) } label: { Label("Удалить из скачанных", systemImage: "trash") }
+            } else if case .running = app.store.states[track.id] {
+                Button { app.store.remove(track.id) } label: { Label("Отменить скачивание", systemImage: "xmark.circle") }
+            } else if app.restore.inBase(track.id) || app.account?.hasPlus == true {
+                Button { app.store.clearFailed(track.id); app.store.download(track) } label: { Label("Скачать", systemImage: "arrow.down.circle") }
+            }
+        }
+        if app.wave.active && app.player.current?.id == track.id && app.account != nil {
+            Button { app.player.dislike(track) } label: { Label("Не нравится", systemImage: "hand.thumbsdown") }
+        }
+        if app.account != nil {
+            Button { app.setLiked(track, !liked) } label: { Label(liked ? "Убрать из «Мне нравится»" : "Мне нравится", systemImage: liked ? "heart.slash" : "heart") }
+        }
+        if let a = track.albumId { Button { navigate(.album(a)) } label: { Label("К альбому", systemImage: "square.stack") } }
+        ForEach(track.artists.filter { isID($0.id) }, id: \.id) { a in
+            Button { navigate(.artist(a.id)) } label: { Label(a.name, systemImage: "person") }
+        }
+    }
+}
+
+struct Tile: View {
+    let title: String
+    let subtitle: String?
+    let cover: String?
+    var size: CGFloat = 140
+    var round = false
+    let onTap: () -> Void
+    var body: some View {
+        Button(action: onTap) {
+            VStack(alignment: round ? .center : .leading, spacing: 6) {
+                CoverView(uri: cover, size: size, radius: 10, round: round, fallback: round ? "person.fill" : "square.stack")
+                Text(title).font(.subheadline.weight(.medium)).lineLimit(1).foregroundStyle(.white)
+                if let s = subtitle, !s.isEmpty { Text(s).font(.caption).lineLimit(1).foregroundStyle(Theme.muted) }
+            }
+            .frame(width: size)
+        }
+        .buttonStyle(PressStyle())
+    }
+}
+
+struct PressStyle: ButtonStyle {
+    var scale: CGFloat = 0.97
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? scale : 1)
+            .opacity(configuration.isPressed ? 0.8 : 1)
+            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+    }
+}
+
+/// «Слушать», shuffle for a list of tracks.
+struct PlayButtons: View {
+    @Environment(AppModel.self) private var app
+    let tracks: [Track]
+    var showDownload = true
+    var body: some View {
+        let any = tracks.contains(where: \.playable)
+        HStack(spacing: 10) {
+            Button { app.player.play(tracks, tracks.firstIndex(where: \.playable) ?? 0) } label: {
+                Label("Слушать", systemImage: "play.fill").font(.headline).padding(.horizontal, 18).padding(.vertical, 10)
+                    .background(Theme.accent, in: Capsule()).foregroundStyle(.black)
+            }
+            Button { let s = tracks.filter(\.playable).shuffled(); app.player.play(s, 0) } label: {
+                Image(systemName: "shuffle").font(.headline).padding(10).background(Theme.card, in: Circle()).foregroundStyle(Theme.accent)
+            }
+            Spacer()
+            if showDownload && (app.account?.hasPlus == true || tracks.contains { app.restore.inBase($0.id) }) {
+                let playable = tracks.filter(\.playable)
+                let done = !playable.isEmpty && playable.allSatisfy { app.store.isDownloaded($0.id) }
+                Button { if !done { app.store.downloadAll(tracks) } } label: {
+                    Image(systemName: done ? "arrow.down.circle.fill" : "arrow.down.circle").font(.title2).foregroundStyle(done ? Theme.accent : .white)
+                }
+                .accessibilityLabel(done ? "Всё скачано" : "Скачать все")
+            }
+        }
+        .buttonStyle(PressStyle(scale: 0.93))
+        .disabled(!any).opacity(any ? 1 : 0.5)
+        .padding(.horizontal, 16).padding(.vertical, 12)
+    }
+}
