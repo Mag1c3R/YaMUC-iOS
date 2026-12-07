@@ -9,7 +9,7 @@ enum Theme {
 }
 
 enum Route: Hashable {
-    case album(String), artist(String), artistTracks(String), playlist(String, String), likes, base, settings, downloads, equalizer, quality(download: Bool)
+    case album(String), artist(String), artistTracks(String), playlist(String, String), likes, chart, releases, base, settings, downloads, equalizer, quality(download: Bool)
 }
 
 private struct NavigateKey: EnvironmentKey { static let defaultValue: (Route) -> Void = { _ in } }

@@ -13,22 +13,27 @@ struct YaMUCApp: App {
     }
 }
 
-private struct Tab: Identifiable { let id: Int; let title: String; let icon: String }
+private final class MiniFrames { var mini = CGRect.zero; var cover = CGRect.zero }
+
+private struct TabItem: Identifiable { let id: Int; let title: String; let icon: String }
 // The same drawings as on Android (res/drawable/ic_tab_*.xml).
-private let tabs = [Tab(id: 0, title: "Главная", icon: "tab-home"), Tab(id: 1, title: "Поиск", icon: "tab-search"), Tab(id: 2, title: "Коллекция", icon: "tab-collection")]
+private let tabs = [TabItem(id: 0, title: "Волна", icon: "tab-wave"), TabItem(id: 1, title: "Главная", icon: "tab-home"),
+                    TabItem(id: 2, title: "Коллекция", icon: "tab-collection"), TabItem(id: 3, title: "Поиск", icon: "tab-search")]
+private let searchTab = 3
 
 struct RootView: View {
     @Environment(AppModel.self) private var app
-    @State private var tab = 0
-    @State private var paths: [[Route]] = [[], [], []]
+    @State private var tab = 1
+    @State private var paths: [[Route]] = [[], [], [], []]
     @State private var loginOpen = false
     // The full player is a card over everything that grows out of the mini player and shrinks back into it.
     @State private var playerShown = false
     @State private var playerOpen = false
     @State private var playerDrag: CGFloat = 0
     @State private var hero = false
-    @State private var miniFrame = CGRect.zero
-    @State private var miniCover = CGRect.zero
+    /// Where the mini player and its cover are. Kept out of SwiftUI's state: the system accessory relays out
+    /// whenever the root view changes, and reporting its frame back into state would loop forever.
+    @State private var frames = MiniFrames()
     @State private var coverFrame: CGRect?
 
     /// Settings and what opens from them cover the whole screen, without the tabs and the mini player, as on Android.
@@ -36,37 +41,10 @@ struct RootView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            ZStack {
-                ForEach(tabs) { t in
-                    NavigationStack(path: $paths[t.id]) {
-                        root(t.id)
-                            .navigationDestination(for: Route.self) { RouteView(route: $0) }
-                    }
-                    .environment(\.navigate) { paths[t.id].append($0) }
-                    .opacity(tab == t.id ? 1 : 0)
-                    .scaleEffect(tab == t.id ? 1 : 0.985)
-                    .allowsHitTesting(tab == t.id)
-                }
-            }
-            .safeAreaInset(edge: .bottom, spacing: 0) {
-                // Floating glass: the lists scroll on under the mini player and the tabs.
-                if !barsHidden {
-                    VStack(spacing: 8) {
-                        MiniPlayer(hidden: playerShown, onFrame: { miniFrame = $0 }, onCoverFrame: { miniCover = $0 }) { openPlayer() }
-                        TabBar(selected: tab) { i in
-                            // The search field of the tab left behind must not keep the keyboard up.
-                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-                            if i == tab { withAnimation { paths[i] = [] } } else { withAnimation(.easeInOut(duration: 0.22)) { tab = i } }
-                        }
-                    }
-                    .padding(.horizontal, 16).padding(.bottom, 2)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-                }
-            }
-            .animation(.spring(response: 0.32, dampingFraction: 0.9), value: barsHidden)
+            if #available(iOS 26.1, *) { systemTabs } else { ownTabs }
             UpdateBanner().padding(.top, 4)
             if playerShown {
-                PlayerLayer(open: playerOpen, drag: $playerDrag, mini: miniFrame, miniCover: miniCover, hero: hero,
+                PlayerLayer(open: playerOpen, drag: $playerDrag, mini: frames.mini, miniCover: frames.cover, hero: hero,
                             coverFrame: $coverFrame, onClose: closePlayer) { route in paths[tab].append(route) }
             }
             if let toast = app.toast {
@@ -82,6 +60,75 @@ struct RootView: View {
         .background(ServiceHostView(host: app.restore.host).frame(width: 1, height: 1).allowsHitTesting(false))
         .environment(\.openLogin) { loginOpen = true }
         .sheet(isPresented: $loginOpen) { LoginView().environment(app) }
+    }
+
+    /// iOS 26.1 and later: the system tab bar and its Liquid Glass, as in Apple Music. The lens there really bends
+    /// what is under it and moves at the system's own speed. The mini player rides on the bar, as in Apple Music:
+    /// scrolling down folds the bar into a circle with the current tab, the player in the middle and search on
+    /// the right; scrolling up unfolds it.
+    @available(iOS 26.1, *)
+    private var systemTabs: some View {
+        TabView(selection: Binding(get: { tab }, set: { select($0) })) {
+            ForEach(tabs) { t in
+                // Icons only, as asked; the title stays for VoiceOver.
+                if t.id == searchTab {
+                    SwiftUI.Tab(value: t.id, role: .search) { stack(t.id) } label: { Image(t.icon).accessibilityLabel(t.title) }
+                } else {
+                    SwiftUI.Tab(value: t.id) { stack(t.id) } label: {
+                        if t.id == 0 { WaveTabIcon().accessibilityLabel(t.title) } else { Image(t.icon).accessibilityLabel(t.title) }
+                    }
+                }
+            }
+        }
+        // Folding only makes sense with the player on the bar.
+        .tabBarMinimizeBehavior(app.player.current != nil ? .onScrollDown : .never)
+        .tabViewBottomAccessory(isEnabled: app.player.current != nil && !barsHidden) {
+            AccessoryPlayer(hidden: playerShown, onFrame: { frames.mini = $0 }, onCoverFrame: { frames.cover = $0 }) { openPlayer() }
+        }
+    }
+
+    private func stack(_ i: Int) -> some View {
+        let hide = paths[i].contains { $0 == .settings || $0 == .equalizer }
+        return NavigationStack(path: $paths[i]) {
+            root(i)
+                .toolbar(hide ? .hidden : .visible, for: .tabBar)
+                .navigationDestination(for: Route.self) {
+                    RouteView(route: $0).toolbar(hide ? .hidden : .visible, for: .tabBar)
+                }
+        }
+        .environment(\.navigate) { paths[i].append($0) }
+    }
+
+    private func select(_ i: Int) {
+        // The search field of the tab left behind must not keep the keyboard up.
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        if i == tab { withAnimation { paths[i] = [] } } else { tab = i }
+    }
+
+    /// Before iOS 26.1: our own glass tabs.
+    private var ownTabs: some View {
+        ZStack {
+                ForEach(tabs) { t in
+                    stack(t.id)
+                    .opacity(tab == t.id ? 1 : 0)
+                    .scaleEffect(tab == t.id ? 1 : 0.985)
+                    .allowsHitTesting(tab == t.id)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                // Floating glass: the lists scroll on under the mini player and the tabs.
+                if !barsHidden {
+                    VStack(spacing: 8) {
+                        MiniPlayer(hidden: playerShown, onFrame: { frames.mini = $0 }, onCoverFrame: { frames.cover = $0 }) { openPlayer() }
+                        TabBar(selected: tab) { i in
+                            if i == tab { select(i) } else { withAnimation(.easeInOut(duration: 0.18)) { select(i) } }
+                        }
+                    }
+                    .padding(.horizontal, 16).padding(.bottom, 2)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+            }
+            .animation(.spring(response: 0.32, dampingFraction: 0.9), value: barsHidden)
     }
 
     private static let grow = Animation.spring(response: 0.42, dampingFraction: 0.86)
@@ -110,9 +157,10 @@ struct RootView: View {
 
     @ViewBuilder private func root(_ i: Int) -> some View {
         switch i {
-        case 0: HomeScreen()
-        case 1: SearchScreen()
-        default: CollectionScreen()
+        case 0: WaveScreen()
+        case 1: HomeScreen()
+        case 2: CollectionScreen()
+        default: SearchScreen()
         }
     }
 }
@@ -184,20 +232,19 @@ private struct TabBar: View {
                     dragging = false
                     let g = gen
                     onSelect(i)
-                    // One continuous move: the lens flies to the tab (stretching on the way for a tap), then sinks
-                    // back into the yellow pill once the flight is all but over. Each step starts from the last one's
-                    // completion, so nothing waits on a timer and nothing jumps.
+                    // As in Apple Music: a quick hop to the tab, and the lens starts to shrink back while still landing.
                     if tap {
-                        withAnimation(.easeOut(duration: 0.16)) { stretch = 1.16 } completion: {
+                        withAnimation(.easeOut(duration: 0.1)) { stretch = 1.14 } completion: {
                             guard g == gen else { return }
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.68)) { stretch = 1 }
+                            withAnimation(.spring(response: 0.22, dampingFraction: 0.72)) { stretch = 1 }
                         }
                     } else {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.75)) { stretch = 1 }
+                        withAnimation(.spring(response: 0.22, dampingFraction: 0.78)) { stretch = 1 }
                     }
-                    withAnimation(.spring(response: 0.36, dampingFraction: 0.8)) { lensX = slot(i); pressed = false } completion: {
+                    withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) { lensX = slot(i); pressed = false }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + (tap ? 0.16 : 0.12)) {
                         guard g == gen else { return }
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.86)) { lens = false }
+                        withAnimation(.spring(response: 0.2, dampingFraction: 0.9)) { lens = false }
                     }
                 })
         }
@@ -210,7 +257,9 @@ private struct TabBar: View {
     private func icons(_ color: @escaping (Int) -> Color) -> some View {
         HStack(spacing: 0) {
             ForEach(tabs) { t in
-                Image(t.icon).renderingMode(.template).resizable().scaledToFit()
+                Group {
+                    if t.id == 0 { WaveTabIcon() } else { Image(t.icon).renderingMode(.template).resizable().scaledToFit() }
+                }
                     .frame(width: 24, height: 24)
                     .foregroundStyle(color(t.id))
                     .frame(maxWidth: .infinity, maxHeight: .infinity)

@@ -101,6 +101,11 @@ final class Api {
         try await get("artists/\(id)/tracks?page=\(page)&page-size=\(size)").obj("result")?.objects("tracks").compactMap(Api.parseTrack) ?? []
     }
 
+    /// The artist's own releases, newest first.
+    func artistReleases(_ id: String, size: Int = 4) async throws -> [Album] {
+        try await get("artists/\(id)/direct-albums?page=0&page-size=\(size)&sort-by=year").obj("result")?.objects("albums").compactMap(Api.parseAlbum) ?? []
+    }
+
     func tracks(_ ids: [String]) async throws -> [Track] {
         guard !ids.isEmpty else { return [] }
         var out: [Track] = []
@@ -239,7 +244,8 @@ final class Api {
         guard let id = o.id() else { return nil }
         let year = o.int("year")
         return Album(id: id, title: o.string("title"), artists: parseArtists(o.objects("artists")),
-                     coverUri: o.string("coverUri").isEmpty ? nil : o.string("coverUri"), year: year > 0 ? year : nil, trackCount: o.int("trackCount"))
+                     coverUri: o.string("coverUri").isEmpty ? nil : o.string("coverUri"), year: year > 0 ? year : nil, trackCount: o.int("trackCount"),
+                     released: o.str("releaseDate").flatMap(date))
     }
 
     static func parseArtist(_ o: JSON) -> Artist? {

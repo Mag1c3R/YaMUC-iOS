@@ -1,5 +1,28 @@
 import SwiftUI
 
+/// The mini player on the system tab bar (iOS 26.1 and later), as in Apple Music: above the tabs, or between
+/// the current tab and search when scrolling down has folded the bar. The bar gives it its glass.
+@available(iOS 26.1, *)
+struct AccessoryPlayer: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.tabViewBottomAccessoryPlacement) private var placement
+    var hidden = false
+    var onFrame: (CGRect) -> Void = { _ in }
+    var onCoverFrame: (CGRect) -> Void = { _ in }
+    let onOpen: () -> Void
+    var body: some View {
+        if let t = app.player.current {
+            MiniRow(track: t, style: placement == .inline ? .inline : .bar, onCoverFrame: onCoverFrame)
+                .contentShape(Rectangle())
+                .onTapGesture(perform: onOpen)
+                .gesture(DragGesture(minimumDistance: 20).onEnded { v in if v.translation.height < -30 { onOpen() } })
+                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { onFrame($0) }
+                .opacity(hidden ? 0 : 1)
+                .allowsHitTesting(!hidden)
+        }
+    }
+}
+
 struct MiniPlayer: View {
     @Environment(AppModel.self) private var app
     /// The full player's card is on screen and stands in for this one.
@@ -26,11 +49,15 @@ struct MiniRow: View {
     @Environment(AppModel.self) private var app
     let track: Track
     var showCover = true
+    /// card: our own floating glass; bar: on the system tab bar; inline: in the folded bar, between the tab and search.
+    enum Style { case card, bar, inline }
+    var style = Style.card
     var onCoverFrame: (CGRect) -> Void = { _ in }
     var body: some View {
         let t = track
-        HStack(spacing: 10) {
-            CoverView(uri: t.coverUri, size: 42, radius: 14)
+        let card = style == .card
+        HStack(spacing: style == .inline ? 8 : 10) {
+            CoverView(uri: t.coverUri, size: card ? 42 : style == .bar ? 32 : 28, radius: card ? 14 : 7)
                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { onCoverFrame($0) }
                 .opacity(showCover ? 1 : 0)
             VStack(alignment: .leading, spacing: 2) {
@@ -44,19 +71,25 @@ struct MiniRow: View {
             .transition(.asymmetric(insertion: .move(edge: app.player.direction > 0 ? .trailing : .leading).combined(with: .opacity), removal: .opacity))
             Spacer(minLength: 4)
             Button { app.player.toggle() } label: {
-                Image(systemName: app.player.playing ? "pause.fill" : "play.fill").font(.title2).frame(width: 40, height: 40)
+                Image(systemName: app.player.playing ? "pause.fill" : "play.fill").font(card ? .title2 : .title3).frame(width: card ? 40 : 34, height: 40)
             }
-            Button { app.player.next() } label: { Image(systemName: "forward.fill").font(.title3).frame(width: 36, height: 40) }
-                .disabled(!app.player.hasNext)
+            // The folded bar has room for play only, as in Apple Music.
+            if style != .inline {
+                Button { app.player.next() } label: { Image(systemName: "forward.fill").font(card ? .title3 : .body).frame(width: card ? 36 : 32, height: 40) }
+                    .disabled(!app.player.hasNext)
+            }
         }
         .foregroundStyle(.white)
-        .padding(.leading, 8).padding(.trailing, 6).padding(.vertical, 7)
+        // On the bar the cover keeps the same margin from the capsule's edge as from its top and bottom.
+        .padding(.leading, card ? 8 : style == .bar ? 14 : 12).padding(.trailing, card ? 6 : 10).padding(.vertical, card ? 7 : 0)
         .overlay(alignment: .bottom) {
-            GeometryReader { g in
-                Theme.accent.frame(width: g.size.width * (app.player.duration > 0 ? min(1, app.player.position / app.player.duration) : 0), height: 2)
+            if card {
+                GeometryReader { g in
+                    Theme.accent.frame(width: g.size.width * (app.player.duration > 0 ? min(1, app.player.position / app.player.duration) : 0), height: 2)
+                }
+                .frame(height: 2)
+                .padding(.horizontal, 18)
             }
-            .frame(height: 2)
-            .padding(.horizontal, 18)
         }
         .animation(.spring(response: 0.35, dampingFraction: 0.85), value: t.id)
     }
@@ -88,7 +121,7 @@ struct PlayerLayer: View {
             let full = CGRect(origin: .zero, size: g.size)
             let start = mini.isEmpty ? CGRect(x: 16, y: g.size.height - 140, width: g.size.width - 32, height: 56) : mini
             let card = open ? full.offsetBy(dx: 0, dy: drag) : start
-            let shape = RoundedRectangle(cornerRadius: open ? 44 : 22, style: .continuous)
+            let shape = RoundedRectangle(cornerRadius: open ? 44 : start.height < 52 ? start.height / 2 : 22, style: .continuous)
             ZStack(alignment: .topLeading) {
                 Color.black.opacity(open ? 0.5 * max(0, 1 - drag / 600) : 0)
                 Color.clear
@@ -104,7 +137,8 @@ struct PlayerLayer: View {
                         .offset(x: card.minX, y: card.minY)
                         .opacity(open ? 1 : 0)
                     if let t = app.player.current {
-                        MiniRow(track: t, showCover: !hero)
+                        // On the system tab bar the mini player is a thin capsule (narrower when the bar is folded).
+                        MiniRow(track: t, showCover: !hero, style: start.height < 52 ? (start.width < 260 ? .inline : .bar) : .card)
                             .frame(width: start.width, height: start.height)
                             .offset(x: card.minX, y: card.minY)
                             .opacity(open ? 0 : 1)

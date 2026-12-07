@@ -9,6 +9,8 @@ struct RouteView: View {
         case .artistTracks(let id): ArtistTracksScreen(id: id)
         case .playlist(let uid, let kind): PlaylistScreen(uid: uid, kind: kind)
         case .likes: LikesScreen()
+        case .chart: ChartScreen()
+        case .releases: ReleasesScreen()
         case .base: BaseScreen()
         case .settings: SettingsScreen()
         case .downloads: DownloadsScreen()
@@ -42,21 +44,30 @@ struct HomeScreen: View {
                     Button { navigate(.settings) } label: { Image(systemName: "gearshape.fill").font(.title2).foregroundStyle(.white) }
                 }
                 .padding(.horizontal, 16).padding(.top, 12)
-                HStack(spacing: 8) {
-                    QuickTile(title: "Мне нравится", icon: "heart.fill") { if app.account != nil { navigate(.likes) } else { openLogin() } }
-                    QuickTile(title: "Скачанные", icon: "arrow.down.circle.fill") { navigate(.downloads) }
-                    QuickTile(title: "База мода", icon: "arrow.counterclockwise.circle.fill") { navigate(.base) }
-                }
-                .padding(.horizontal, 12).padding(.vertical, 16)
-                if app.account == nil { LoginCard() } else { WaveCard() }
-                SectionTitle(text: "Чарт")
-                Loader("chart", load: { app.restore.fixAll(try await app.api.chart()) }) { chart in
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(chart.prefix(50).enumerated()), id: \.element.id) { i, t in
-                            TrackRow(track: t, number: i + 1) { app.player.play(chart, i) }
-                        }
+                .padding(.bottom, 4)
+                // As in Apple Music: each shelf shows a part, its title opens everything.
+                if app.account == nil && app.localLikes.isEmpty { LoginCard().padding(.top, 12) }
+                else {
+                    ShelfTitle(text: "Мне нравится") { navigate(.likes) }
+                    Loader("likes:\(app.account?.uid ?? ""):\(app.likes.count)", load: { try await app.likedTracks() }) { likes in
+                        if likes.isEmpty { ShelfNote(text: "Отмечайте треки сердечком — они появятся здесь") }
+                        else { TrackShelf(tracks: Array(likes.prefix(20))) { app.player.play(likes, $0) } }
                     }
+                    .frame(minHeight: 120)
                 }
+                if app.account != nil {
+                    ShelfTitle(text: "Новинки ваших артистов") { navigate(.releases) }
+                    Loader("releases:\(app.account?.uid ?? ""):\(app.likes.count)", load: { try await app.newReleases() }) { albums in
+                        if albums.isEmpty { ShelfNote(text: "За полгода у ваших артистов ничего не вышло") }
+                        else { AlbumShelf(albums: Array(albums.prefix(12))) }
+                    }
+                    .frame(minHeight: 120)
+                }
+                ShelfTitle(text: "Чарт") { navigate(.chart) }
+                Loader("chart", load: { app.restore.fixAll(try await app.api.chart()) }) { chart in
+                    TrackShelf(tracks: Array(chart.prefix(20)), numbered: true) { app.player.play(chart, $0) }
+                }
+                .frame(minHeight: 120)
             }
             .padding(.bottom, 24)
         }
@@ -65,20 +76,155 @@ struct HomeScreen: View {
     }
 }
 
-private struct QuickTile: View {
-    let title: String
-    let icon: String
+/// «Title ›»: the whole title opens the full list.
+private struct ShelfTitle: View {
+    let text: String
     let onTap: () -> Void
     var body: some View {
         Button(action: onTap) {
-            VStack(alignment: .leading, spacing: 10) {
-                Image(systemName: icon).foregroundStyle(Theme.accent).font(.title3)
-                Text(title).font(.subheadline.weight(.medium)).foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.7)
+            HStack(spacing: 4) {
+                Text(text).font(.title3.bold()).foregroundStyle(.white)
+                Image(systemName: "chevron.right").font(.subheadline.weight(.bold)).foregroundStyle(Theme.muted)
             }
-            .frame(maxWidth: .infinity, alignment: .leading).padding(14)
-            .background(Theme.card, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .contentShape(Rectangle())
         }
-        .buttonStyle(PressStyle(scale: 0.93))
+        .buttonStyle(PressStyle())
+        .padding(.horizontal, 16).padding(.top, 24).padding(.bottom, 8)
+        .accessibilityHint("Открыть всё")
+    }
+}
+
+private struct ShelfNote: View {
+    let text: String
+    var body: some View {
+        Text(text).font(.subheadline).foregroundStyle(Theme.muted).padding(.horizontal, 16).frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Tracks four to a column; the columns page sideways and the next one peeks in, as in Apple Music.
+struct TrackShelf: View {
+    @Environment(AppModel.self) private var app
+    let tracks: [Track]
+    var numbered = false
+    let onPlay: (Int) -> Void
+    var body: some View {
+        let columns = stride(from: 0, to: tracks.count, by: 4).map { Array($0..<min($0 + 4, tracks.count)) }
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 12) {
+                ForEach(columns, id: \.first) { column in
+                    VStack(spacing: 0) {
+                        ForEach(column, id: \.self) { i in
+                            ShelfRow(track: tracks[i], number: numbered ? i + 1 : nil) { onPlay(i) }
+                            if i != column.last { Divider().overlay(Color.white.opacity(0.06)).padding(.leading, numbered ? 82 : 58) }
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .containerRelativeFrame(.horizontal) { w, _ in w - 56 }
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollTargetBehavior(.viewAligned)
+        .contentMargins(.horizontal, 16, for: .scrollContent)
+    }
+}
+
+private struct ShelfRow: View {
+    @Environment(AppModel.self) private var app
+    let track: Track
+    let number: Int?
+    let onPlay: () -> Void
+    var body: some View {
+        let isCurrent = app.player.current?.id == track.id
+        Button(action: onPlay) {
+            HStack(spacing: 10) {
+                if let number {
+                    Text("\(number)").font(.subheadline.weight(.semibold).monospacedDigit()).foregroundStyle(Theme.muted).frame(width: 24)
+                }
+                ZStack {
+                    CoverView(uri: track.coverUri, size: 48, radius: 6)
+                    if isCurrent { Color.black.opacity(0.45).clipShape(RoundedRectangle(cornerRadius: 6)); PlayingBars(playing: app.player.playing) }
+                }
+                .frame(width: 48, height: 48)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(track.fullTitle).font(.subheadline).lineLimit(1).foregroundStyle(isCurrent ? Theme.accent : .white)
+                    HStack(spacing: 4) {
+                        if track.explicit { Badge(text: "E") }
+                        if track.inBase { Badge(text: "UNC", filled: true) }
+                        Text(track.artistLine).lineLimit(1).font(.caption).foregroundStyle(Theme.muted)
+                    }
+                }
+                Spacer(minLength: 0)
+                Menu { TrackMenu(track: track) } label: {
+                    Image(systemName: "ellipsis").foregroundStyle(Theme.muted).frame(width: 26, height: 40).contentShape(Rectangle())
+                }
+            }
+            .padding(.vertical, 5)
+            .contentShape(Rectangle())
+            .opacity(track.playable ? 1 : 0.55)
+        }
+        .buttonStyle(PressStyle())
+        .disabled(!track.playable)
+        .contextMenu { TrackMenu(track: track) }
+    }
+}
+
+/// Big album covers in a row.
+private struct AlbumShelf: View {
+    @Environment(\.navigate) private var navigate
+    let albums: [Album]
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 12) {
+                ForEach(albums) { a in Tile(title: a.title, subtitle: releaseLine(a), cover: a.coverUri, size: 160) { navigate(.album(a.id)) } }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollTargetBehavior(.viewAligned)
+        .contentMargins(.horizontal, 16, for: .scrollContent)
+    }
+}
+
+private let releaseDay: DateFormatter = { let f = DateFormatter(); f.locale = Locale(identifier: "ru_RU"); f.dateFormat = "d MMMM"; return f }()
+func releaseLine(_ a: Album) -> String {
+    [a.artistLine, a.released.map { releaseDay.string(from: $0) } ?? ""].filter { !$0.isEmpty }.joined(separator: " · ")
+}
+
+/// Everything new from the artists the listener likes.
+struct ReleasesScreen: View {
+    @Environment(AppModel.self) private var app
+    @Environment(\.navigate) private var navigate
+    var body: some View {
+        Loader("releases:\(app.likes.count)", load: { try await app.newReleases() }) { albums in
+            if albums.isEmpty { MessageView(icon: "sparkles", text: "За полгода у ваших артистов ничего не вышло") }
+            else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 12, alignment: .top), GridItem(.flexible(), spacing: 12, alignment: .top)], spacing: 18) {
+                        ForEach(albums) { a in
+                            Button { navigate(.album(a.id)) } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    CachedCover(uri: a.coverUri)
+                                    Text(a.title).font(.subheadline.weight(.medium)).lineLimit(1).foregroundStyle(.white)
+                                    Text(releaseLine(a)).font(.caption).lineLimit(1).foregroundStyle(Theme.muted)
+                                }
+                            }
+                            .buttonStyle(PressStyle())
+                        }
+                    }
+                    .padding(16).padding(.bottom, 8)
+                }
+            }
+        }
+        .screen("Новинки ваших артистов")
+    }
+}
+
+/// A square cover as wide as its column.
+private struct CachedCover: View {
+    let uri: String?
+    var body: some View {
+        Color.clear.aspectRatio(1, contentMode: .fit)
+            .overlay { GeometryReader { g in CoverView(uri: uri, size: g.size.width, radius: 10) } }
     }
 }
 
@@ -402,18 +548,23 @@ private struct EntryRow: View {
 struct LikesScreen: View {
     @Environment(AppModel.self) private var app
     var body: some View {
-        TrackListScreen(title: "Мне нравится", key: "\(app.account?.uid ?? ""):\(app.likes.count)") {
-            // Yandex's likes and the local ones (tracks gone from Yandex), newest like first.
-            let local = app.localLikes
-            guard !local.isEmpty || app.account != nil else { throw ApiError(message: "Войдите через Яндекс ID") }
-            var yandex: [(id: String, at: Date?)] = []
-            if let uid = app.account?.uid { yandex = try await app.api.likedTracks(uid) }
-            // A Yandex like without a time keeps its place after the dated ones.
-            let all = yandex.filter { local[$0.id] == nil }.enumerated().map { ($1.id, $1.at ?? Date(timeIntervalSince1970: -Double($0))) }
-                + local.map { ($0.key, $0.value) }
-            let ids = all.sorted { $0.1 > $1.1 }.map(\.0)
-            return app.restore.fixAll(try await app.api.tracks(ids))
+        TrackListScreen(title: "Мне нравится", key: "\(app.account?.uid ?? ""):\(app.likes.count)") { try await app.likedTracks() }
+    }
+}
+
+struct ChartScreen: View {
+    @Environment(AppModel.self) private var app
+    var body: some View {
+        Loader("chart", load: { app.restore.fixAll(try await app.api.chart()) }) { chart in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    PlayButtons(tracks: chart)
+                    ForEach(Array(chart.enumerated()), id: \.offset) { i, t in TrackRow(track: t, number: i + 1, showCover: true) { app.player.play(chart, i) } }
+                }
+                .padding(.bottom, 24)
+            }
         }
+        .screen("Чарт")
     }
 }
 

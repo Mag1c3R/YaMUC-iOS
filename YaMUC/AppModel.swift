@@ -118,6 +118,50 @@ final class AppModel {
         }
     }
 
+    // MARK: Home
+    @ObservationIgnored private var likedCache: (key: String, tracks: [Track])?
+    @ObservationIgnored private var releasesCache: (key: String, albums: [Album])?
+
+    /// Yandex's likes and the local ones (tracks gone from Yandex), newest like first.
+    func likedTracks() async throws -> [Track] {
+        let key = "\(account?.uid ?? ""):\(likes.count)"
+        if let c = likedCache, c.key == key { return c.tracks }
+        let local = localLikes
+        guard !local.isEmpty || account != nil else { throw ApiError(message: "Войдите через Яндекс ID") }
+        var yandex: [(id: String, at: Date?)] = []
+        if let uid = account?.uid { yandex = try await api.likedTracks(uid) }
+        // A Yandex like without a time keeps its place after the dated ones.
+        let all = yandex.filter { local[$0.id] == nil }.enumerated().map { ($1.id, $1.at ?? Date(timeIntervalSince1970: -Double($0))) }
+            + local.map { ($0.key, $0.value) }
+        let ids = all.sorted { $0.1 > $1.1 }.map(\.0)
+        let tracks = restore.fixAll(try await api.tracks(ids))
+        likedCache = (key, tracks)
+        return tracks
+    }
+
+    /// What came out in the last half year from the artists the listener likes most, newest first.
+    func newReleases() async throws -> [Album] {
+        let liked = try await likedTracks()
+        let key = liked.prefix(400).map(\.id).joined(separator: ",").hashValue.description
+        if let c = releasesCache, c.key == key { return c.albums }
+        // The artists met most often among the latest likes.
+        var count: [String: Int] = [:]
+        for t in liked.prefix(400) { for a in t.artists where isID(a.id) { count[a.id, default: 0] += 1 } }
+        let artists = count.sorted { $0.value > $1.value }.prefix(40).map(\.key)
+        let since = Date().addingTimeInterval(-183 * 86400)
+        let api = api
+        var found: [String: Album] = [:]
+        await withTaskGroup(of: [Album].self) { group in
+            for id in artists { group.addTask { (try? await api.artistReleases(id)) ?? [] } }
+            for await list in group {
+                for a in list where (a.released ?? .distantPast) >= since { found[a.id] = a }
+            }
+        }
+        let albums = found.values.sorted { ($0.released ?? .distantPast) > ($1.released ?? .distantPast) }
+        releasesCache = (key, albums)
+        return albums
+    }
+
     func signOut() {
         auth.signOut()
         account = nil

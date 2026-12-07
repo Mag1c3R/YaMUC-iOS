@@ -214,9 +214,10 @@ private struct Flow: Layout {
 }
 
 // MARK: Моя волна
-private let diversity = [("favorite", "Любимое"), ("discover", "Незнакомое"), ("popular", "Популярное"), ("default", "Любое")]
-private let mood = [("active", "Бодрое"), ("fun", "Весёлое"), ("calm", "Спокойное"), ("sad", "Грустное"), ("all", "Любое")]
-private let language = [("russian", "Русский"), ("not-russian", "Иностранный"), ("any", "Любой")]
+// «Любое» first: it is the default, so the chosen chip shows before the line is scrolled.
+private let diversity = [("default", "Любое"), ("favorite", "Любимое"), ("discover", "Незнакомое"), ("popular", "Популярное")]
+private let mood = [("all", "Любое"), ("active", "Бодрое"), ("fun", "Весёлое"), ("calm", "Спокойное"), ("sad", "Грустное")]
+private let language = [("any", "Любой"), ("russian", "Русский"), ("not-russian", "Иностранный")]
 
 private func waveLabel(_ s: WaveSettings) -> String {
     [diversity.first { $0.0 == s.diversity && s.diversity != "default" }?.1,
@@ -224,47 +225,153 @@ private func waveLabel(_ s: WaveSettings) -> String {
      language.first { $0.0 == s.language && s.language != "any" }?.1].compactMap { $0 }.joined(separator: " · ")
 }
 
-struct WaveCard: View {
+/// «Моя волна» as its own tab: the moving colours fill the top of the screen, the bars of the tab's icon
+/// dance while the wave plays, and the wave's settings sit right under the button.
+struct WaveScreen: View {
     @Environment(AppModel.self) private var app
-    @State private var sheet = false
+    @Environment(\.navigate) private var navigate
+    @Environment(\.openLogin) private var openLogin
+    @State private var restart: Task<Void, Never>?
+
     var body: some View {
         let wave = app.wave
         let playing = wave.active && app.player.playing
-        Button { if wave.active { app.player.toggle() } else { wave.play() } } label: {
-            ZStack(alignment: .leading) {
-                WaveBlobs(moving: playing)
-                LinearGradient(colors: [.black.opacity(0.55), .clear], startPoint: .leading, endPoint: .trailing)
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack {
-                        Text("Моя волна").font(.system(size: 30, weight: .black)).foregroundStyle(.white)
-                        Spacer()
-                        Button { sheet = true } label: { Image(systemName: "slider.horizontal.3").font(.title3).foregroundStyle(.white).padding(8) }
+        GeometryReader { g in
+            let top = g.safeAreaInsets.top
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    ZStack(alignment: .top) {
+                        WaveBlobs(moving: playing)
+                        LinearGradient(colors: [.clear, .clear, Theme.background], startPoint: .top, endPoint: .bottom)
+                        VStack(spacing: 12) {
+                            Spacer(minLength: 0)
+                            WaveBars(playing: playing).frame(height: 64)
+                            Text("Моя волна").font(.system(size: 44, weight: .black)).foregroundStyle(.white)
+                            Text(subtitle).font(.subheadline.weight(.medium)).foregroundStyle(.white.opacity(0.85))
+                                .lineLimit(1).padding(.horizontal, 32)
+                                .contentTransition(.opacity)
+                            Button {
+                                if wave.active { app.player.toggle() } else if app.signedIn { wave.play() } else { openLogin() }
+                            } label: {
+                                ZStack {
+                                    Circle().fill(Theme.accent).frame(width: 78, height: 78)
+                                        .shadow(color: Theme.accent.opacity(0.45), radius: playing ? 22 : 10)
+                                    if wave.starting { ProgressView().tint(.black) }
+                                    else {
+                                        Image(systemName: playing ? "pause.fill" : "play.fill").font(.system(size: 30, weight: .bold)).foregroundStyle(.black)
+                                            .contentTransition(.symbolEffect(.replace))
+                                    }
+                                }
+                            }
+                            .buttonStyle(PressStyle(scale: 0.9))
+                            .accessibilityLabel(playing ? "Пауза" : "Слушать волну")
+                            .padding(.top, 6)
+                            if wave.mixBase && app.restore.enabled {
+                                Text("без цензуры").font(.caption.bold()).foregroundStyle(.black)
+                                    .padding(.horizontal, 10).padding(.vertical, 4).background(.white.opacity(0.9), in: Capsule())
+                                    .padding(.top, 4)
+                            }
+                            Spacer().frame(height: 18)
+                        }
+                        HStack {
+                            Spacer()
+                            Button { navigate(.settings) } label: { Image(systemName: "gearshape.fill").font(.title2).foregroundStyle(.white) }
+                        }
+                        .padding(.horizontal, 16).padding(.top, top + 12)
                     }
-                    let label = waveLabel(wave.settings)
-                    Text(wave.active ? (app.player.current.map { "\($0.artistLine) — \($0.fullTitle)" } ?? "") : (label.isEmpty ? "Бесконечный поток под ваш вкус" : label))
-                        .font(.subheadline).foregroundStyle(.white.opacity(0.85)).lineLimit(1)
-                    Spacer(minLength: 4)
-                    HStack {
-                        if wave.mixBase && app.restore.enabled {
-                            Text("без цензуры").font(.caption.bold()).foregroundStyle(.black)
-                                .padding(.horizontal, 10).padding(.vertical, 5).background(.white.opacity(0.9), in: Capsule())
+                    .frame(height: 470 + top)
+                    .animation(.easeInOut(duration: 0.25), value: subtitle)
+                    if !app.signedIn { LoginCard().padding(.bottom, 8) }
+                    settings
+                }
+                .padding(.bottom, 24)
+            }
+            .ignoresSafeArea(edges: .top)
+        }
+        .background(Theme.background)
+        .toolbar(.hidden, for: .navigationBar)
+        .task { if app.signedIn { await app.wave.loadSettings() } }
+    }
+
+    private var subtitle: String {
+        let wave = app.wave
+        if wave.active, let t = app.player.current { return "\(t.artistLine) — \(t.fullTitle)" }
+        let label = waveLabel(wave.settings)
+        return label.isEmpty ? "Бесконечный поток под ваш вкус" : label
+    }
+
+    private var settings: some View {
+        let wave = app.wave
+        return VStack(alignment: .leading, spacing: 16) {
+            Text("Настроить волну").font(.title3.bold())
+            group("Характер", diversity, wave.settings.diversity) { var s = wave.settings; s.diversity = $0; wave.update(s) }
+            group("Настроение", mood, wave.settings.mood) { var s = wave.settings; s.mood = $0; wave.update(s) }
+            group("Язык", language, wave.settings.language) { var s = wave.settings; s.language = $0; wave.update(s) }
+            Toggle(isOn: Binding(get: { wave.mixBase }, set: { wave.setMixBase($0); changed() })) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Без цензуры").font(.headline)
+                    Text("Подмешивать треки, которые Яндекс заблокировал: из базы мода, по артистам из волны").font(.footnote).foregroundStyle(Theme.muted)
+                }
+            }
+            .tint(Theme.accent)
+            .padding(14).background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        }
+        .padding(.horizontal, 16).padding(.top, 8)
+    }
+
+    private func group(_ title: String, _ options: [(String, String)], _ selected: String, _ pick: @escaping (String) -> Void) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title).font(.footnote.bold()).foregroundStyle(Theme.accent)
+            // One line that scrolls sideways, edge to edge, so no chip drops onto a line of its own.
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(options, id: \.0) { id, name in
+                        Button { pick(id); changed() } label: {
+                            Text(name).font(.subheadline.weight(.medium)).padding(.horizontal, 14).padding(.vertical, 8)
+                                .background(selected == id ? Theme.accent : Theme.card, in: Capsule())
+                                .foregroundStyle(selected == id ? .black : .white)
                         }
-                        Spacer()
-                        ZStack {
-                            Circle().fill(.black).frame(width: 56, height: 56)
-                            if wave.starting { ProgressView().tint(Theme.accent) }
-                            else { Image(systemName: playing ? "pause.fill" : "play.fill").font(.title2).foregroundStyle(Theme.accent) }
-                        }
+                        .buttonStyle(PressStyle(scale: 0.93))
                     }
                 }
-                .padding(18)
+                .padding(.horizontal, 16)
+                .animation(.spring(response: 0.3), value: selected)
             }
-            .frame(height: 180)
-            .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .padding(.horizontal, -16)
         }
-        .buttonStyle(PressStyle(scale: 0.97))
-        .padding(.horizontal, 16).padding(.bottom, 8)
-        .sheet(isPresented: $sheet) { WaveSettingsSheet().environment(app).presentationDetents([.medium, .large]) }
+    }
+
+    /// A playing wave picks up new settings by starting over, once the taps stop.
+    private func changed() {
+        guard app.wave.active else { return }
+        restart?.cancel()
+        restart = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            if !Task.isCancelled { app.wave.play() }
+        }
+    }
+}
+
+/// The five bars of the tab's icon, dancing while the wave plays.
+private struct WaveBars: View {
+    let playing: Bool
+    private static let rest: [CGFloat] = [0.27, 0.65, 1, 0.57, 0.22]
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1 / 30, paused: !playing)) { tl in
+            let t = tl.date.timeIntervalSinceReferenceDate
+            GeometryReader { g in
+                HStack(alignment: .center, spacing: g.size.height * 0.09) {
+                    ForEach(0..<5, id: \.self) { i in
+                        let k = playing ? 0.3 + 0.7 * abs(sin(t * (2.1 + Double(i) * 0.37) + Double(i) * 1.3)) : Self.rest[i]
+                        Capsule().fill(Theme.accent)
+                            .frame(width: g.size.height * 0.15, height: max(g.size.height * 0.15, g.size.height * k))
+                    }
+                }
+                .frame(width: g.size.width, height: g.size.height)
+            }
+            .animation(.spring(response: 0.4, dampingFraction: 0.7), value: playing)
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -284,43 +391,6 @@ private struct WaveBlobs: View {
                 blob(Color(red: 0.95, green: 0.35, blue: 0.2).opacity(0.85), w * (0.75 + 0.08 * cos(k * 0.45)), h * (0.5 + 0.2 * sin(k * 0.7)), h * 0.95)
                 blob(Color(red: 0.75, green: 0.15, blue: 0.5).opacity(0.7), w * (0.9 + 0.05 * sin(k * 0.8)), h * (1.0 + 0.1 * cos(k * 0.6)), h * 0.8)
             }
-        }
-    }
-}
-
-struct WaveSettingsSheet: View {
-    @Environment(AppModel.self) private var app
-    @Environment(\.dismiss) private var dismiss
-    @State private var changed = false
-    var body: some View {
-        let wave = app.wave
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
-                Text("Настроить волну").font(.title2.bold())
-                Text("Яндекс подберёт треки под выбранное").font(.footnote).foregroundStyle(Theme.muted)
-                group("Характер", diversity, wave.settings.diversity) { var s = wave.settings; s.diversity = $0; wave.update(s) }
-                group("Настроение", mood, wave.settings.mood) { var s = wave.settings; s.mood = $0; wave.update(s) }
-                group("Язык", language, wave.settings.language) { var s = wave.settings; s.language = $0; wave.update(s) }
-                Toggle(isOn: Binding(get: { wave.mixBase }, set: { changed = true; wave.setMixBase($0) })) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Без цензуры").font(.headline)
-                        Text("Подмешивать треки, которые Яндекс заблокировал: из базы мода, по артистам из волны").font(.footnote).foregroundStyle(Theme.muted)
-                    }
-                }
-                .tint(Theme.accent)
-                .padding(14).background(Theme.card, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            }
-            .padding(20)
-        }
-        .background(Theme.background)
-        .task { if app.signedIn { await wave.loadSettings() } }
-        .onDisappear { if changed && wave.active { wave.play() } }
-    }
-
-    private func group(_ title: String, _ options: [(String, String)], _ selected: String, _ pick: @escaping (String) -> Void) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.footnote.bold()).foregroundStyle(Theme.accent)
-            FlowChips(items: options, selected: selected) { id in changed = true; pick(id) }
         }
     }
 }

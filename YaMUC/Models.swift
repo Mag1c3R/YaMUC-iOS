@@ -49,6 +49,8 @@ struct Album: Identifiable, Hashable {
     var coverUri: String?
     var year: Int?
     var trackCount: Int
+    /// The release day, when Yandex gives it.
+    var released: Date? = nil
     var volumes: [[Track]] = []
     var artistLine: String { artists.map(\.name).joined(separator: ", ") }
     var tracks: [Track] { volumes.flatMap { $0 } }
