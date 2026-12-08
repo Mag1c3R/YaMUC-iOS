@@ -77,6 +77,8 @@ final class Player {
     @ObservationIgnored private var outMuted = false
     /// The next track is running under the piece's end, on its clock.
     @ObservationIgnored private var spareRunning = false
+    /// Where on the piece's clock the next track's deck was started, and how far its volume nudge has got (0…2).
+    @ObservationIgnored private var spareStart: (at: Double, nudge: Int) = (0, 0)
     /// The piece's time when last seen moving, and when (uptime).
     @ObservationIgnored private var pieceSeen: (t: Double, at: Double) = (-1, 0)
     /// The playing track's beats, worked out once it starts (for the screen to pulse with).
@@ -646,7 +648,15 @@ final class Player {
                     // Quiet until the piece's last moments, then up as the piece fades: the same samples, so no seam.
                     knob?.setFade(.init(from: r.exit - r.fade, to: r.exit, out: false))
                     sp.player.automaticallyWaitsToMinimizeStalling = false
-                    sp.player.seek(to: CMTime(seconds: r.exit - r.fade - 0.25, preferredTimescale: 44100), toleranceBefore: .zero, toleranceAfter: .zero)
+                    // Its audio loaded and ready where it will start, so the start on the piece's clock lands on time
+                    // (a deck that only seeked can start late, and then the piece ends before it is heard).
+                    let deck = sp.player
+                    deck.seek(to: CMTime(seconds: r.exit - r.fade - 0.25, preferredTimescale: 44100), toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] done in
+                        MainActor.assumeIsolated {
+                            guard done, let self, self.cuedForRender, self.spare?.player === deck, deck.rate == 0, deck.status == .readyToPlay else { return }
+                            deck.preroll(atRate: 1) { ok in if !ok { NSLog("YMUC mix: the next track's deck did not preroll") } }
+                        }
+                    }
                 }
                 // In: the piece starts on the playing track's sample at its entry, on the same clock.
                 if cuedForRender, mixDeckPrerolled, let md = mixDeck, playing, avp.rate == 1,
@@ -1346,7 +1356,14 @@ final class Player {
             let host = CMSyncConvertTime(CMTime(seconds: at, preferredTimescale: 44100), from: tb, to: CMClockGetHostTimeClock())
             sp.player.volume = 1
             sp.player.setRate(1, time: CMTime(seconds: r.exit - r.fade - lead + (at - joinAt), preferredTimescale: 44100), atHostTime: host)
-            spareRunning = true
+            spareRunning = true; spareStart = (at, 0)
+        }
+        // A deck started on a host time is muted by AVFoundation for the start, and now and then that mute stays. Its
+        // volume is changed (so it reaches the audio queue) just after the start, while its own fade still holds it
+        // silent: so it is heard when the piece fades into it, and not only after the hand-over — that gap was heard.
+        if spareRunning, spareStart.nudge < 2, t >= spareStart.at + 0.04 {
+            if spareStart.nudge == 0 { sp.player.volume = 0.99; spareStart.nudge = 1 }
+            else if t >= spareStart.at + 0.08 { sp.player.volume = 1; spareStart.nudge = 2 }
         }
         let k = min(1, max(0, (pos - pl.start) / pl.length))
         let ip = r.inAt(t)
@@ -1355,7 +1372,11 @@ final class Player {
                     start: pl.start, end: pl.end, nextStart: pl.nextStart, nextEnd: pl.nextEnd,
                     progress: max(k, t / r.duration), nextPosition: ip >= 0 ? ip : pl.nextStart, nextDuration: nd.isFinite && nd > 0 ? nd : 0,
                     swap: pl.swap, swapped: pos >= pl.swap, label: pl.label, ramping: pl.rate != 1 && pos < pl.end))
-        if t >= r.duration - 0.03, spareRunning { handOver() }
+        if t >= r.duration - 0.03, spareRunning {
+            let expected = r.exit + (t - r.duration)
+            NSLog("YMUC mix: next track's deck at %.3f (piece says %.3f), status %d", Self.time(sp.player), expected, sp.player.timeControlStatus.rawValue)
+            handOver()
+        }
     }
 
     /// The mix is over (or the track ended): the second deck, already playing the next track, becomes the player.
