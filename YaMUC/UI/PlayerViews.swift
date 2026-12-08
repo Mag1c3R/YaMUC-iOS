@@ -93,12 +93,12 @@ struct MiniRow: View {
             .id(t.id)
             .transition(.asymmetric(insertion: .move(edge: app.player.direction > 0 ? .trailing : .leading).combined(with: .opacity), removal: .opacity))
             Spacer(minLength: 4)
-            Button { app.player.toggle() } label: {
+            Button { Haptics.play(); app.player.toggle() } label: {
                 Image(systemName: app.player.playing ? "pause.fill" : "play.fill").font(card ? .title2 : .title3).frame(width: card ? 40 : 34, height: 40)
             }
             // The folded bar has room for play only, as in Apple Music.
             if style != .inline {
-                Button { app.player.next() } label: { Image(systemName: "forward.fill").font(card ? .title3 : .body).frame(width: card ? 36 : 32, height: 40) }
+                Button { Haptics.tap(); app.player.next() } label: { Image(systemName: "forward.fill").font(card ? .title3 : .body).frame(width: card ? 36 : 32, height: 40) }
                     .disabled(!app.player.hasNext)
             }
         }
@@ -247,13 +247,14 @@ struct FullPlayer: View {
             let duration = nextShown.map { $0.nextDuration > 0 ? $0.nextDuration : Double($0.next.durationMs) / 1000 } ?? p.duration
             VStack(spacing: 0) {
                 HStack {
-                    Button { close() } label: { Image(systemName: "chevron.down").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
+                    Button { Haptics.tap(); close() } label: { Image(systemName: "chevron.down").font(.title3.weight(.semibold)).frame(width: 44, height: 44) }
                     Spacer()
                     Capsule().fill(Color(white: 0.4)).frame(width: 36, height: 5)
                     Spacer()
                     Menu { TrackMenu(track: t).environment(\.navigate) { r in close(); onNavigate(r) } } label: {
                         Image(systemName: "ellipsis").font(.title3).frame(width: 44, height: 44)
                     }
+                    .simultaneousGesture(TapGesture().onEnded { Haptics.tap() })
                 }
                 .padding(.horizontal, 8)
 
@@ -289,14 +290,14 @@ struct FullPlayer: View {
                         HStack(spacing: 4) {
                             if t.inBase { Badge(text: "UNC", filled: true) }
                             if let a = t.artists.first(where: { isID($0.id) }) {
-                                Button(t.artistLine) { close(); onNavigate(.artist(a.id)) }.foregroundStyle(Theme.muted).lineLimit(1)
+                                Button(t.artistLine) { Haptics.tap(); close(); onNavigate(.artist(a.id)) }.foregroundStyle(Theme.muted).lineLimit(1)
                             } else { Text(t.artistLine).foregroundStyle(Theme.muted).lineLimit(1) }
                         }
                     }
                     Spacer()
                     if app.account != nil {
                         let liked = app.likes.contains(t.id)
-                        Button { app.setLiked(t, !liked) } label: {
+                        Button { Haptics.tap(); app.setLiked(t, !liked) } label: {
                             Image(systemName: liked ? "heart.fill" : "heart").font(.title2).foregroundStyle(liked ? Theme.accent : .white)
                                 .symbolEffect(.bounce, value: liked)
                         }
@@ -324,11 +325,11 @@ struct FullPlayer: View {
                 .padding(.horizontal, 24).padding(.top, 8)
 
                 HStack {
-                    Button { p.toggleShuffle() } label: { Image(systemName: "shuffle").foregroundStyle(p.shuffle ? Theme.accent : Theme.muted) }
+                    Button { Haptics.tap(); p.toggleShuffle() } label: { Image(systemName: "shuffle").foregroundStyle(p.shuffle ? Theme.accent : Theme.muted) }
                     Spacer()
-                    Button { p.previous() } label: { Image(systemName: "backward.fill").font(.title) }
+                    Button { Haptics.tap(); p.previous() } label: { Image(systemName: "backward.fill").font(.title) }
                     Spacer()
-                    Button { p.toggle() } label: {
+                    Button { Haptics.play(); p.toggle() } label: {
                         ZStack {
                             // The button pulses a little on each beat, together with the cover.
                             ZStack {
@@ -341,9 +342,9 @@ struct FullPlayer: View {
                     }
                     .buttonStyle(PressStyle(scale: 0.9))
                     Spacer()
-                    Button { p.next() } label: { Image(systemName: "forward.fill").font(.title) }.disabled(!p.hasNext)
+                    Button { Haptics.tap(); p.next() } label: { Image(systemName: "forward.fill").font(.title) }.disabled(!p.hasNext)
                     Spacer()
-                    Button { p.cycleRepeat() } label: {
+                    Button { Haptics.tap(); p.cycleRepeat() } label: {
                         Image(systemName: p.repeatMode == .one ? "repeat.1" : "repeat").foregroundStyle(p.repeatMode == .off ? Theme.muted : Theme.accent)
                     }
                 }
@@ -414,7 +415,7 @@ private struct Pill<Icon: View>: View {
 
     var body: some View {
         // Just the icon, as asked: no caption, no plate. Turned on, it is yellow.
-        Button(action: onTap) {
+        Button { Haptics.tap(); onTap() } label: {
             icon().font(.system(size: 22, weight: .semibold)).frame(height: 26)
                 .frame(maxWidth: .infinity).frame(height: 44)
                 .foregroundStyle(active ? Theme.accent : .white)
@@ -466,7 +467,7 @@ private struct DownloadPill: View {
             }
         }
         .confirmationDialog("Удалить «\(track.fullTitle)» из скачанных?", isPresented: $askRemove, titleVisibility: .visible) {
-            Button("Удалить", role: .destructive) { store.remove(track.id) }
+            Button("Удалить", role: .destructive) { Haptics.tap(); store.remove(track.id) }
         }
     }
 }
@@ -511,7 +512,7 @@ private struct SyncedLyrics: View {
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .padding(.vertical, 8)
                             .contentShape(Rectangle())
-                            .onTapGesture { app.player.seek(Double(line.timeMs) / 1000) }
+                            .onTapGesture { Haptics.tap(); app.player.seek(Double(line.timeMs) / 1000) }
                             .animation(.spring(response: 0.45, dampingFraction: 0.7), value: current)
                             .id(i)
                     }
@@ -556,7 +557,7 @@ struct QueueView: View {
                 ForEach(p.upNext, id: \.offset) { e in
                     QueueRow(track: e.track, current: false)
                         .contentShape(Rectangle())
-                        .onTapGesture { p.playAt(e.offset) }
+                        .onTapGesture { Haptics.tap(); p.playAt(e.offset) }
                         .listRowBackground(Color.clear)
                 }
                 .onDelete { set in
@@ -789,7 +790,7 @@ private struct UpNextCard: View {
             }()
         case .mixing: "\(mix.ramping ? "Сводим темп" : "Смешиваем") · \(mix.label.isEmpty ? "Бас-свап эквалайзером" : mix.label)"
         }
-        Button(action: onTap) {
+        Button { Haptics.tap(); onTap() } label: {
             HStack(spacing: 10) {
                 CoverView(uri: mix.next.coverUri, size: 40, radius: 8)
                 VStack(alignment: .leading, spacing: 2) {

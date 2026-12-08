@@ -8,6 +8,17 @@ enum Theme {
     static let placeholder = Color(white: 0.14)
 }
 
+/// A short tap of the Taptic Engine under a finger: light for the player's buttons, firmer for play and pause, a
+/// tick when a choice is made. The generators are kept, so the tap comes without delay.
+@MainActor enum Haptics {
+    private static let light = UIImpactFeedbackGenerator(style: .light)
+    private static let medium = UIImpactFeedbackGenerator(style: .medium)
+    private static let tick = UISelectionFeedbackGenerator()
+    static func tap() { light.impactOccurred() }
+    static func play() { medium.impactOccurred() }
+    static func select() { tick.selectionChanged() }
+}
+
 enum Route: Hashable {
     case album(String), artist(String), artistTracks(String), playlist(String, String), likes, chart, releases, freshReleases, popularPlaylists, listening, base, settings, downloads, equalizer, quality(download: Bool), transition, whatsNew
 }
@@ -322,11 +333,11 @@ struct PlayButtons: View {
     var body: some View {
         let any = tracks.contains(where: \.playable)
         HStack(spacing: 10) {
-            Button { app.player.play(tracks, tracks.firstIndex(where: \.playable) ?? 0) } label: {
+            Button { Haptics.play(); app.player.play(tracks, tracks.firstIndex(where: \.playable) ?? 0) } label: {
                 Label("Слушать", systemImage: "play.fill").font(.headline).padding(.horizontal, 18).padding(.vertical, 10)
                     .background(Theme.accent, in: Capsule()).foregroundStyle(.black)
             }
-            Button { let s = tracks.filter(\.playable).shuffled(); app.player.play(s, 0) } label: {
+            Button { Haptics.play(); let s = tracks.filter(\.playable).shuffled(); app.player.play(s, 0) } label: {
                 Image(systemName: "shuffle").font(.headline).padding(10).background(Theme.card, in: Circle()).foregroundStyle(Theme.accent)
             }
             Spacer()

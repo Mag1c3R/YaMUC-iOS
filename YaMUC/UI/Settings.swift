@@ -170,7 +170,7 @@ struct QualityScreen: View {
         let selection = download ? $model.downloadQuality : $model.quality
         List {
             ForEach(Quality.allCases) { q in
-                Button { selection.wrappedValue = q } label: {
+                Button { if selection.wrappedValue != q { Haptics.select() }; selection.wrappedValue = q } label: {
                     HStack {
                         Text2(title: q.title, subtitle: q.subtitle)
                         Spacer()
@@ -194,7 +194,7 @@ struct TransitionScreen: View {
     var body: some View {
         List {
             ForEach(Transition.allCases) { t in
-                Button { app.player.transition = t } label: {
+                Button { if app.player.transition != t { Haptics.select() }; app.player.transition = t } label: {
                     HStack {
                         Text2(title: t.title, subtitle: t.subtitle)
                         Spacer()

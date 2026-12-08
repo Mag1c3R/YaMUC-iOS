@@ -263,6 +263,7 @@ struct WaveScreen: View {
                                 .lineLimit(1).padding(.horizontal, 32)
                                 .contentTransition(.opacity)
                             Button {
+                                Haptics.play()
                                 if wave.active { app.player.toggle() } else if app.signedIn { wave.play() } else { openLogin() }
                             } label: {
                                 ZStack {
@@ -289,7 +290,7 @@ struct WaveScreen: View {
                         }
                         HStack {
                             Spacer()
-                            Button { navigate(.settings) } label: { Image(systemName: "gearshape.fill").font(.title2).foregroundStyle(.white) }
+                            Button { Haptics.tap(); navigate(.settings) } label: { Image(systemName: "gearshape.fill").font(.title2).foregroundStyle(.white) }
                         }
                         .padding(.horizontal, 16).padding(.top, top + 12)
                     }
@@ -321,7 +322,7 @@ struct WaveScreen: View {
             group("Характер", diversity, wave.settings.diversity) { var s = wave.settings; s.diversity = $0; wave.update(s) }
             group("Настроение", mood, wave.settings.mood) { var s = wave.settings; s.mood = $0; wave.update(s) }
             group("Язык", language, wave.settings.language) { var s = wave.settings; s.language = $0; wave.update(s) }
-            Toggle(isOn: Binding(get: { wave.mixBase }, set: { wave.setMixBase($0); changed() })) {
+            Toggle(isOn: Binding(get: { wave.mixBase }, set: { Haptics.tap(); wave.setMixBase($0); changed() })) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Без цензуры").font(.headline)
                     Text("Подмешивать треки, которые Яндекс заблокировал: из базы мода, по артистам из волны").font(.footnote).foregroundStyle(Theme.muted)
@@ -412,7 +413,7 @@ private struct OptionCarousel: View {
             settle?.cancel()
             settle = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 350_000_000)
-                if !Task.isCancelled { pick(new) }
+                if !Task.isCancelled { Haptics.tap(); pick(new) }
                 settle = nil
             }
         }

@@ -243,6 +243,7 @@ private struct TabBar: View {
                     let tap = !dragging && i != selected
                     dragging = false
                     let g = gen
+                    Haptics.tap()
                     onSelect(i)
                     // As in Apple Music: a quick hop to the tab, and the lens starts to shrink back while still landing.
                     if tap {
