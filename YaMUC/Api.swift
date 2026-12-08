@@ -8,7 +8,14 @@ struct ApiError: LocalizedError {
 }
 
 /// Stream location of a track; preview = Yandex gave only 30 seconds (no Plus or not signed in).
-struct StreamURL { let url: URL; let preview: Bool }
+/// codec is "mp3", "flac" or "flac-mp4"; aesKey is set when the file comes encrypted (AES-CTR, zero nonce).
+struct StreamURL {
+    let url: URL
+    let preview: Bool
+    var codec = "mp3"
+    var aesKey: Data? = nil
+    var isLossless: Bool { codec.hasPrefix("flac") }
+}
 
 /// Yandex Music's API (api.music.yandex.net), the one its own apps use. Requests carry the
 /// user's own token when signed in; without it the catalogue is readable and audio is a preview.
@@ -18,8 +25,8 @@ final class Api {
     /// A random id for this run of the app, sent only while signed out.
     private static let device = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
     private static let salt = "XGRlBW9FXlekgbPrRHuSiA"
-    /// Key the Yandex Music apps sign lyrics requests with.
-    private static let lyricsKey = "p93jhgh689SBReK6ghtw62"
+    /// Key the Yandex Music apps sign lyrics and get-file-info requests with.
+    private static let signKey = "p93jhgh689SBReK6ghtw62"
 
     let session: URLSession
     private let token: () -> String?
@@ -230,7 +237,7 @@ final class Api {
     /// Yandex's lyrics as LRC (with timings) or plain text; nil when it has none.
     func lyrics(_ trackId: String, synced: Bool) async throws -> String? {
         let ts = Int(Date().timeIntervalSince1970)
-        let mac = HMAC<SHA256>.authenticationCode(for: Data("\(trackId)\(ts)".utf8), using: SymmetricKey(data: Data(Api.lyricsKey.utf8)))
+        let mac = HMAC<SHA256>.authenticationCode(for: Data("\(trackId)\(ts)".utf8), using: SymmetricKey(data: Data(Api.signKey.utf8)))
         let sign = Data(mac).base64EncodedString()
         let r: JSON
         do { r = try await get("tracks/\(trackId)/lyrics?format=\(synced ? "LRC" : "TEXT")&timeStamp=\(ts)&sign=\(Api.enc(sign))") }
@@ -252,6 +259,7 @@ final class Api {
         guard let best = full.filter({ $0.int("bitrateInKbps") <= maxKbps }).max(by: { $0.int("bitrateInKbps") < $1.int("bitrateInKbps") })
                 ?? full.min(by: { $0.int("bitrateInKbps") < $1.int("bitrateInKbps") }),
               let infoUrl = best.str("downloadInfoUrl") else { throw ApiError(message: "Яндекс не отдаёт этот трек") }
+        NSLog("YMUC stream %@: mp3 %@ kbps offered, took %d (limit %d)%@", trackId, full.map { $0.int("bitrateInKbps") }.sorted().description, best.int("bitrateInKbps"), maxKbps, best.bool("preview") ? ", preview" : "")
         let (data, _) = try await session.data(for: request(infoUrl))
         let xml = String(data: data, encoding: .utf8) ?? ""
         func tag(_ name: String) throws -> String {
@@ -264,6 +272,52 @@ final class Api {
         guard let url = URL(string: "https://\(host)/get-mp3/\(sign)/\(ts)\(path)") else { throw ApiError(message: "Нет ссылки на файл") }
         return StreamURL(url: url, preview: best.bool("preview"))
     }
+
+    /// The lossless file (FLAC) through get-file-info, the request Yandex's own apps use for «без потерь»; nil when
+    /// Yandex gives this track or account no FLAC (then the caller takes the best MP3).
+    func losslessURL(_ trackId: String) async throws -> StreamURL? {
+        for transport in ["raw", "encraw"] {
+            let ts = Int(Date().timeIntervalSince1970), codecs = "flac,flac-mp4"
+            let msg = "\(ts)\(trackId)lossless\(codecs.replacingOccurrences(of: ",", with: ""))\(transport)"
+            let mac = HMAC<SHA256>.authenticationCode(for: Data(msg.utf8), using: SymmetricKey(data: Data(Api.signKey.utf8)))
+            var sign = Data(mac).base64EncodedString()
+            while sign.hasSuffix("=") { sign.removeLast() }
+            let (data, resp) = try await session.data(for: request("get-file-info?ts=\(ts)&trackId=\(trackId)&quality=lossless&codecs=\(Api.enc(codecs))&transports=\(transport)&sign=\(Api.enc(sign))"))
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            guard code == 200 else {
+                NSLog("YMUC stream %@: lossless (%@) refused %d: %@", trackId, transport, code, String(String(data: data, encoding: .utf8)?.prefix(200) ?? ""))
+                continue
+            }
+            guard let info = ((try? JSONSerialization.jsonObject(with: data)) as? JSON)?.obj("result")?.obj("downloadInfo") else { continue }
+            let codec = info.string("codec")
+            let link = info.str("url") ?? (info["urls"] as? [String])?.first ?? ""
+            let hex = info.string("key")
+            let key: Data? = hex.count == 32 || hex.count == 64 ? Data(stride(from: 0, to: hex.count, by: 2).compactMap {
+                UInt8(hex[hex.index(hex.startIndex, offsetBy: $0)..<hex.index(hex.startIndex, offsetBy: $0 + 2)], radix: 16) }) : nil
+            NSLog("YMUC stream %@: lossless asked → %@ %@, %@%@", trackId, info.string("quality"), codec, info.string("transport"), key != nil ? ", encrypted" : "")
+            guard codec.hasPrefix("flac"), link.hasPrefix("https://"), let url = URL(string: link) else { return nil }
+            if info.string("transport") == "encraw" && key == nil { continue }
+            return StreamURL(url: url, preview: false, codec: codec, aesKey: key)
+        }
+        return nil
+    }
+
+    /// The stream at q: FLAC for «Без потерь» when Yandex has it, else the best MP3 up to the quality's bitrate.
+    /// The player opens a track several times (playback, the automix's reads): one link serves them for a while.
+    func streamURL(_ trackId: String, quality q: Quality) async throws -> StreamURL {
+        let memo = "\(trackId):\(q.rawValue)"
+        if let (s, at) = streamsLock.withLock({ streams[memo] }), Date().timeIntervalSince(at) < 600 { return s }
+        var s: StreamURL?
+        if q.isLossless {
+            do { s = try await losslessURL(trackId) } catch { NSLog("YMUC stream %@: lossless failed: %@", trackId, error.localizedDescription) }
+        }
+        let r: StreamURL
+        if let s { r = s } else { r = try await streamURL(trackId, maxKbps: q.kbps) }
+        streamsLock.withLock { if streams.count > 200 { streams.removeAll() }; streams[memo] = (r, Date()) }
+        return r
+    }
+    private var streams: [String: (StreamURL, Date)] = [:]
+    private let streamsLock = NSLock()
 
     // MARK: Parsing
     static func enc(_ s: String) -> String {

@@ -111,15 +111,18 @@ func tracksWord(_ n: Int) -> String {
 }
 
 enum Quality: String, CaseIterable, Identifiable {
-    case low, normal, high
+    case low, normal, high, lossless
     var id: String { rawValue }
-    var kbps: Int { switch self { case .low: 128; case .normal: 192; case .high: 320 } }
-    var title: String { switch self { case .low: "Экономичное"; case .normal: "Оптимальное"; case .high: "Превосходное" } }
+    /// The MP3 bitrate; for «Без потерь» the one taken where Yandex has no FLAC.
+    var kbps: Int { switch self { case .low: 128; case .normal: 192; case .high, .lossless: 320 } }
+    var isLossless: Bool { self == .lossless }
+    var title: String { switch self { case .low: "Экономичное"; case .normal: "Оптимальное"; case .high: "Превосходное"; case .lossless: "Без потерь" } }
     var subtitle: String {
         switch self {
         case .low: "128 кбит/с и ниже — бережёт трафик"
         case .normal: "192 кбит/с — баланс звука и трафика"
-        case .high: "До 320 кбит/с — лучший звук"
+        case .high: "До 320 кбит/с"
+        case .lossless: "FLAC, файлы в 3–4 раза больше; где его нет — 320 кбит/с"
         }
     }
 }

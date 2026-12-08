@@ -2,6 +2,7 @@ import Foundation
 import AVFoundation
 import Observation
 import UniformTypeIdentifiers
+import CommonCrypto
 
 enum DownloadState: Equatable { case running(Double), failed(String) }
 
@@ -51,7 +52,17 @@ final class AudioStore {
     }
 
     // MARK: Downloads
-    func file(_ id: String) -> URL { dlDir.appendingPathComponent("\(id).mp3") }
+    /// The downloaded file: .mp3, or .flac / .m4a for a lossless one (AVFoundation tells the format by the name).
+    func file(_ id: String) -> URL {
+        for ext in ["flac", "m4a"] {
+            let u = dlDir.appendingPathComponent("\(id).\(ext)")
+            if FileManager.default.fileExists(atPath: u.path) { return u }
+        }
+        return dlDir.appendingPathComponent("\(id).mp3")
+    }
+    private func file(_ id: String, codec: String) -> URL { dlDir.appendingPathComponent("\(id).\(Self.ext(codec))") }
+    nonisolated static func ext(_ codec: String) -> String { codec == "flac" ? "flac" : codec == "flac-mp4" ? "m4a" : "mp3" }
+    private func removeFiles(_ id: String) { for ext in ["mp3", "flac", "m4a"] { try? FileManager.default.removeItem(at: dlDir.appendingPathComponent("\(id).\(ext)")) } }
     func isDownloaded(_ id: String) -> Bool { downloads.contains { $0.id == id } }
     func downloadedFile(_ id: String) -> URL? { isDownloaded(id) ? file(id) : nil }
 
@@ -73,7 +84,7 @@ final class AudioStore {
                 saveIndex()
                 states[t.id] = nil
             } catch {
-                try? FileManager.default.removeItem(at: file(t.id))
+                removeFiles(t.id)
                 if !Task.isCancelled { states[t.id] = .failed(error.localizedDescription) }
             }
         }
@@ -88,7 +99,7 @@ final class AudioStore {
 
     func remove(_ id: String) {
         tasks[id]?.cancel(); tasks[id] = nil
-        try? FileManager.default.removeItem(at: file(id))
+        removeFiles(id)
         fromBase.remove(id); defaults.set(Array(fromBase), forKey: "downloadsFromBase")
         downloads.removeAll { $0.id == id }
         saveIndex()
@@ -111,21 +122,21 @@ final class AudioStore {
         if app.restore.inBase(t.id) {
             do {
                 for url in try await app.restore.sources(t.id) {
-                    do { try await save(url, to: file(t.id), id: t.id); app.restore.reportSuccess(t.id); return true } catch { failure = error }
+                    do { removeFiles(t.id); try await save(url, to: file(t.id, codec: "mp3"), id: t.id); app.restore.reportSuccess(t.id); return true } catch { failure = error }
                 }
             } catch { failure = error }
         }
         if t.available {
             do {
-                let s = try await app.api.streamURL(t.id, maxKbps: app.downloadQuality.kbps)
-                if !s.preview { try await save(s.url, to: file(t.id), id: t.id); return false }
+                let s = try await app.api.streamURL(t.id, quality: app.downloadQuality)
+                if !s.preview { removeFiles(t.id); try await save(s.url, to: file(t.id, codec: s.codec), id: t.id, aesKey: s.aesKey); return false }
                 failure = failure ?? ApiError(message: "Яндекс даёт только превью: нужен вход и Плюс")
             } catch { failure = failure ?? error }
         }
         throw failure ?? ApiError(message: "Трек недоступен")
     }
 
-    private func save(_ url: URL, to dest: URL, id: String) async throws {
+    private func save(_ url: URL, to dest: URL, id: String, aesKey: Data? = nil) async throws {
         let progress = ProgressRelay { [weak self] p in Task { @MainActor in if case .running = self?.states[id] { self?.states[id] = .running(p) } } }
         let (tmp, response) = try await URLSession.shared.download(from: url, delegate: progress)
         guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
@@ -133,7 +144,14 @@ final class AudioStore {
         }
         let fm = FileManager.default
         try? fm.removeItem(at: dest)
-        try fm.moveItem(at: tmp, to: dest)
+        if let aesKey {
+            // Yandex's encrypted FLAC is kept decrypted, like every other download.
+            guard let ctr = AESCTR(key: aesKey) else { throw ApiError(message: "Не удалось расшифровать файл") }
+            try ctr.update(try Data(contentsOf: tmp)).write(to: dest, options: .atomic)
+            try? fm.removeItem(at: tmp)
+        } else {
+            try fm.moveItem(at: tmp, to: dest)
+        }
     }
 
     // MARK: Cache
@@ -151,7 +169,10 @@ final class AudioStore {
         return names.first { $0.hasPrefix(prefix.replacingOccurrences(of: ".mp3", with: "")) }.map { cacheDir.appendingPathComponent($0) }
     }
 
-    nonisolated static func fileName(_ key: String) -> String { key.replacingOccurrences(of: ":", with: "_") + ".mp3" }
+    /// "y:<id>:<kbps>" for an MP3, "y:<id>:flac" / "y:<id>:flac-mp4" for FLAC; the file is named for its format.
+    nonisolated static func fileName(_ key: String) -> String {
+        key.replacingOccurrences(of: ":", with: "_") + "." + ext(String(key.split(separator: ":").last ?? ""))
+    }
 
     /// Keeps the cache under its limit, dropping the tracks played longest ago.
     nonisolated static func trim(_ dir: URL) {
@@ -179,7 +200,7 @@ final class AudioStore {
 
     private func size(of dir: URL) -> Int64 {
         ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? [])
-            .filter { $0.pathExtension == "mp3" }
+            .filter { ["mp3", "flac", "m4a"].contains($0.pathExtension) }
             .reduce(0) { $0 + Int64((try? $1.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0) }
     }
 }
@@ -216,11 +237,26 @@ final class CachingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
     private var failure: Error?
     private var finished = false
     private var pending: [AVAssetResourceLoadingRequest] = []
+    /// Set for an encrypted file: the bytes are decrypted as they come (the whole file comes in order from the start).
+    private let decrypt: AESCTR?
+    /// FLAC's type is known from the key; the server's MIME type is not trusted for it.
+    private let fixedType: Bool
+
+    /// The decryption keys of encrypted streams, by their URL (set when the link is fetched).
+    nonisolated(unsafe) private static var keys: [URL: Data] = [:]
+    private static let keysLock = NSLock()
+    static func register(_ url: URL, aesKey: Data?) { guard let aesKey else { return }; keysLock.withLock { keys[url] = aesKey } }
 
     init(remote: URL, cacheKey: String, cacheDir: URL) {
         self.remote = remote
         self.cacheDir = cacheDir
         cacheFile = cacheDir.appendingPathComponent(AudioStore.fileName(cacheKey))
+        decrypt = Self.keysLock.withLock { Self.keys[remote] }.flatMap { AESCTR(key: $0) }
+        switch cacheFile.pathExtension {
+        case "flac": contentType = "org.xiph.flac"; fixedType = true
+        case "m4a": contentType = UTType.mpeg4Audio.identifier; fixedType = true
+        default: fixedType = false
+        }
     }
 
     /// The asset to play: its URL has the custom scheme, so every read comes through this loader.
@@ -260,7 +296,8 @@ final class CachingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
             }
             self.expected = response.expectedContentLength
             let ext = self.remote.pathExtension.lowercased()
-            if let mime = response.mimeType, mime.hasPrefix("audio/"), let t = UTType(mimeType: mime) { self.contentType = t.identifier }
+            if self.fixedType {}
+            else if let mime = response.mimeType, mime.hasPrefix("audio/"), let t = UTType(mimeType: mime) { self.contentType = t.identifier }
             else if !ext.isEmpty, let t = UTType(filenameExtension: ext), t.conforms(to: .audio) { self.contentType = t.identifier }
             completionHandler(.allow)
             self.process()
@@ -268,7 +305,7 @@ final class CachingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
-        queue.async { self.data.append(chunk); self.process() }
+        queue.async { self.data.append(self.decrypt?.update(chunk) ?? chunk); self.process() }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -304,5 +341,31 @@ final class CachingLoader: NSObject, AVAssetResourceLoaderDelegate, URLSessionDa
             if Int(dr.currentOffset) >= end || (finished && Int(dr.currentOffset) >= data.count) { req.finishLoading(); return true }
             return false
         }
+    }
+}
+
+/// AES-CTR with a zero nonce, the way Yandex encrypts its lossless files; fed in order from the file's start.
+final class AESCTR: @unchecked Sendable {
+    private var ref: CCCryptorRef?
+
+    init?(key: Data) {
+        let iv = [UInt8](repeating: 0, count: kCCBlockSizeAES128)
+        let status = key.withUnsafeBytes { k in
+            CCCryptorCreateWithMode(CCOperation(kCCEncrypt), CCMode(kCCModeCTR), CCAlgorithm(kCCAlgorithmAES), CCPadding(ccNoPadding),
+                                    iv, k.baseAddress, key.count, nil, 0, 0, CCModeOptions(kCCModeOptionCTR_BE), &ref)
+        }
+        if status != kCCSuccess { return nil }
+    }
+
+    deinit { if let ref { CCCryptorRelease(ref) } }
+
+    func update(_ input: Data) -> Data {
+        guard let ref, !input.isEmpty else { return input }
+        var out = Data(count: input.count)
+        var moved = 0
+        out.withUnsafeMutableBytes { o in input.withUnsafeBytes { i in
+            _ = CCCryptorUpdate(ref, i.baseAddress, input.count, o.baseAddress, input.count, &moved)
+        } }
+        return out
     }
 }

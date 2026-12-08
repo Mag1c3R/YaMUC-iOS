@@ -433,12 +433,17 @@ final class Player {
             do { out += try await restore.sources(t.id).map { .remote($0, cacheKey: "b:\(t.id)") } } catch { failure = error }
         }
         if t.available {
-            let kbps = app.quality.kbps
-            if !inBase, let f = app.store.cachedFile("y:\(t.id):\(kbps)") { return [.file(f)] }
+            let q = app.quality, kbps = q.kbps
+            // For «Без потерь» an MP3 already cached does not stop the FLAC: Yandex is asked first.
+            if !inBase, q.isLossless, let f = app.store.cachedFile("y:\(t.id):flac") ?? app.store.cachedFile("y:\(t.id):flac-mp4") { return [.file(f)] }
+            if !inBase, !q.isLossless, let f = app.store.cachedFile("y:\(t.id):\(kbps)") { return [.file(f)] }
             do {
-                let s = try await app.api.streamURL(t.id, maxKbps: kbps)
+                let s = try await app.api.streamURL(t.id, quality: q)
+                let key = s.isLossless ? "y:\(t.id):\(s.codec)" : "y:\(t.id):\(kbps)"
+                CachingLoader.register(s.url, aesKey: s.aesKey)
                 // For a base track this is the fallback when the base failed: a full stream only, not a preview.
-                if !s.preview { out.append(.remote(s.url, cacheKey: "y:\(t.id):\(kbps)")) }
+                if !s.preview, !inBase, !s.isLossless, let f = app.store.cachedFile(key) { out.append(.file(f)) }
+                else if !s.preview { out.append(.remote(s.url, cacheKey: key)) }
                 else if !inBase { out.append(.remote(s.url, cacheKey: nil)) }
             } catch {
                 failure = failure ?? error

@@ -115,6 +115,7 @@ final class EQProcessor {
     private var channels = 2
     private var version = -1
     private var on = false
+    private var preamp: Float = 1
     private var isFloat = true
     private let knob: BassKnob?
     private var cur = BassKnob.Knobs()
@@ -167,6 +168,8 @@ final class EQProcessor {
             version = v
             on = enabled && gains.contains { $0 != 0 }
             for i in 0..<5 { coefs[i] = Self.coef(band: i, db: Double(gains[i]), rate: sampleRate) }
+            // Turned down by the biggest boost, so a boosted band of a loud track is not cut off at full scale.
+            preamp = Float(pow(10, -Double(max(0, gains.max() ?? 0)) / 20))
         }
         guard isFloat, frames > 0 else { return }
         let peakIn = knob != nil ? Self.peak(list) : 0
@@ -208,9 +211,10 @@ final class EQProcessor {
             }
             states[channel][b] = s
         }
-        // A little headroom so boosted bands do not clip. (A value off the numbers is not clipped to full scale.)
+        // The headroom for the boosts (preamp), then full scale as a last guard. (A value off the numbers is not clipped to full scale.)
         var i = 0
-        for _ in 0..<frames { let v = p[i]; if v.isFinite { p[i] = max(-1, min(1, v)) } else { p[i] = 0; broken = true }; i += stride }
+        let pre = preamp
+        for _ in 0..<frames { let v = p[i] * pre; if v.isFinite { p[i] = max(-1, min(1, v)) } else { p[i] = 0; broken = true }; i += stride }
     }
 
     /// The automix's DJ controls on this item: an isolator (low, mid and high bands), the filter (high-pass), the
