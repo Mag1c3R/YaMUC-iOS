@@ -123,6 +123,8 @@ struct Features {
     var heardFrom = 0.0
     var chroma: [Float] = []
     var voice: [Float] = []
+    /// The voice was listened for. False: nothing is known about it (the voice rules are off), not "no voice".
+    var voiceKnown = false
     /// A downbeat where an 8-bar phrase starts, and how clearly the music changes every 8 bars there (0…1; below
     /// ~0.15 the phrase grid is a guess and only the bars are to be trusted).
     var phrase = 0.0
@@ -191,6 +193,94 @@ struct Features {
             t += beat
         }
         return n >= 8 ? Double(hits) / Double(n) : nil
+    }
+    /// The open decision O1 (for the log only; `beatFit` still decides): whether the grid holds, apart from how many
+    /// hits there are. Strong hits are the onset's peaks at 2× its median on `a`…`b` (and at least a tenth of its
+    /// largest, so a quiet stretch gives no noise), 70 ms apart at least. `align`: the share of their strength within
+    /// 35 ms of the grid's eighths. `drift`: how far those on the grid move off it from the start to the end (the
+    /// Theil–Sen slope of their offsets, times the length), seconds. `presence`: the share of whole bars with a hit
+    /// within 35 ms of a quarter (at a quarter of the strong hits there at least); `brk`: the longest run of bars without. Nil under 8 strong hits or 4 bars.
+    struct GridStats {
+        let align: Double, drift: Double, presence: Double, brk: Int, peaks: Int
+        /// For the log only: how the strong hits keep to the grid's quarters, eighths and sixteenths whatever its
+        /// phase (the strength-weighted resultant length of their phases, 0…1; about 1/√peaks by chance), and where
+        /// they sit against the quarters on average (ms, + late).
+        var r4 = 0.0, r8 = 0.0, r16 = 0.0, lag = 0.0
+        /// For the log only, a drift that does not lean on the ±35 ms window: the stretch in four parts, in each the
+        /// strength-weighted mean phase of all strong hits against the grid's eighths, unwrapped part to part; the
+        /// spread of those offsets (seconds). Parts whose hits keep no eighth period (R under 0.3, or under 3 hits)
+        /// are left out; nil when fewer than two parts are left.
+        var drift2: Double? = nil
+    }
+    func gridStats(_ a: Double, _ b: Double) -> GridStats? {
+        guard hasGrid, !onset.isEmpty else { return nil }
+        let lo = max(a, heardFrom), hi = min(b, heardTo)
+        let i0 = max(0, Int(((lo - heardFrom) / hop).rounded())), i1 = min(onset.count, Int(((hi - heardFrom) / hop).rounded()))
+        guard i1 - i0 > 8, hi - lo >= 16 * beat else { return nil }
+        let seg = onset[i0..<i1]
+        let sorted = seg.sorted()
+        let thr = max(2 * sorted[sorted.count / 2], 0.1 * (sorted.last ?? 0))
+        guard thr > 0 else { return nil }
+        let g = max(1, Int((0.07 / hop).rounded()))
+        var peaks: [(t: Double, v: Double)] = []
+        for i in i0..<i1 where onset[i] >= thr {
+            var top = true
+            for j in max(i0, i - g)...min(i1 - 1, i + g) where j != i { if onset[j] > onset[i] || (onset[j] == onset[i] && j < i) { top = false; break } }
+            if top { peaks.append((heardFrom + Double(i) * hop, Double(onset[i]))) }
+        }
+        guard peaks.count >= 8 else { return nil }
+        func off(_ t: Double, _ step: Double) -> Double { let k = ((t - downbeat) / step).rounded(); return t - (downbeat + k * step) }
+        let on = peaks.filter { abs(off($0.t, beat / 2)) <= 0.035 }
+        let align = on.reduce(0) { $0 + $1.v } / peaks.reduce(0) { $0 + $1.v }
+        var slopes: [Double] = []
+        for x in 0..<on.count { for y in (x + 1)..<max(x + 1, on.count) where on[y].t - on[x].t > 0.001 {
+            slopes.append((off(on[y].t, beat / 2) - off(on[x].t, beat / 2)) / (on[y].t - on[x].t)) } }
+        let drift = slopes.isEmpty ? 0 : abs(slopes.sorted()[slopes.count / 2]) * (hi - lo)
+        // A bar counts as played only with a hit at a quarter of the strong ones on the grid (their 90th percentile)
+        // at least: a pad or a voice in a break leaves faint peaks that may land on the grid by chance.
+        let strong = on.isEmpty ? 0 : on.map(\.v).sorted()[on.count * 9 / 10]
+        var bars = 0, hit = 0, run = 0, brk = 0, bar = barAtOrAfter(lo)
+        while bar + 4 * beat <= hi + 0.001 {
+            let has = on.contains { $0.v >= 0.25 * strong && $0.t >= bar - 0.035 && $0.t < bar + 4 * beat - 0.035 && abs(off($0.t, beat)) <= 0.035 }
+            bars += 1; if has { hit += 1; run = 0 } else { run += 1; brk = max(brk, run) }
+            bar += 4 * beat
+        }
+        guard bars >= 4 else { return nil }
+        var stats = GridStats(align: align, drift: drift, presence: Double(hit) / Double(bars), brk: brk, peaks: peaks.count)
+        let total = peaks.reduce(0) { $0 + $1.v }
+        func phase(_ step: Double) -> (r: Double, mean: Double) {
+            var c = 0.0, s = 0.0
+            for p in peaks { let a = 2 * Double.pi * (p.t - downbeat) / step; c += p.v * cos(a); s += p.v * sin(a) }
+            return (hypot(c, s) / total, atan2(s, c) / (2 * Double.pi) * step)
+        }
+        let q = phase(beat)
+        stats.r4 = q.r; stats.lag = q.mean; stats.r8 = phase(beat / 2).r; stats.r16 = phase(beat / 4).r
+        let step = beat / 2, part = (hi - lo) / 4
+        var offs: [Double] = []
+        for k in 0..<4 {
+            let a0 = lo + Double(k) * part, a1 = a0 + part
+            var c = 0.0, sn = 0.0, w = 0.0, n = 0
+            for p in peaks where p.t >= a0 && p.t < a1 { let a = 2 * Double.pi * (p.t - downbeat) / step; c += p.v * cos(a); sn += p.v * sin(a); w += p.v; n += 1 }
+            guard n >= 3, w > 0, hypot(c, sn) / w >= 0.3 else { continue }
+            let o = atan2(sn, c) / (2 * Double.pi) * step
+            if let last = offs.last { var d = o - last; d -= (d / step).rounded() * step; offs.append(last + d) } else { offs.append(o) }
+        }
+        if offs.count >= 2 { stats.drift2 = offs.max()! - offs.min()! }
+        return stats
+    }
+    /// What O1 would decide for a mix from two tracks' stats (the worse of them): "reject", "short", "any", or
+    /// "unknown" when neither was measured (one side unmeasured counts as at most "short"). For the log only.
+    static func o1Verdict(_ a: GridStats?, _ b: GridStats?) -> String {
+        func one(_ s: GridStats) -> Int { s.align < 0.6 || s.drift > 0.025 || s.brk >= 2 ? 0 : s.align < 0.8 || s.presence < 0.5 ? 1 : 2 }
+        let known = [a, b].compactMap { $0 }
+        guard !known.isEmpty else { return "unknown" }
+        let v = min(known.map(one).min()!, known.count < 2 ? 1 : 2)
+        return ["reject", "short", "any"][v]
+    }
+    static func o1Note(_ s: GridStats?) -> String {
+        s.map { String(format: "align %.2f drift %.0f ms presence %.2f brk %d peaks %d [R 4/8/16 %.2f/%.2f/%.2f lag %+.0f ms drift2 %@]",
+                       $0.align, $0.drift * 1000, $0.presence, $0.brk, $0.peaks, $0.r4, $0.r8, $0.r16, $0.lag * 1000,
+                       $0.drift2.map { String(format: "%.0f ms", $0 * 1000) } ?? "-") } ?? "not measured"
     }
     /// How loud `a`…`b` is on average, dB against the loud parts; nil outside what was heard.
     func level(_ a: Double, _ b: Double) -> Double? {
@@ -287,7 +377,7 @@ enum Analyzer {
         var f = env.features(ending: ending)
         f.heardFrom = start
         f.chroma = Listen.chroma(pcm, rate: rate)
-        f.voice = Listen.voice(pcm, rate: rate)
+        if let v = Listen.voice(pcm, rate: rate) { f.voice = v; f.voiceKnown = true }
         return f
     }
 

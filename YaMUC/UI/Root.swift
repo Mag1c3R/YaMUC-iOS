@@ -143,8 +143,8 @@ struct RootView: View {
             .animation(.spring(response: 0.32, dampingFraction: 0.9), value: barsHidden)
     }
 
-    private static let grow = Animation.spring(response: 0.42, dampingFraction: 0.86)
-    private static let shrink = Animation.spring(response: 0.4, dampingFraction: 0.9)
+    private static let grow = Animation.spring(response: 0.36, dampingFraction: 0.86)
+    private static let shrink = Animation.spring(response: 0.34, dampingFraction: 0.9)
 
     private func openPlayer() {
         guard !playerShown, app.player.current != nil else { return }

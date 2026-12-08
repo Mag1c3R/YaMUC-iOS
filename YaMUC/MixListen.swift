@@ -57,16 +57,18 @@ enum Listen {
         return out
     }
 
-    /// How sure the system's sound classifier is, each second, that a voice sings, raps or speaks (0…1).
-    nonisolated static func voice(_ x: [Float], rate: Double) -> [Float] {
+    /// How sure the system's sound classifier is, each second, that a voice sings, raps or speaks (0…1). Nil when it
+    /// could not listen (too short, no classifier, or it gave nothing): then nothing is known about the voice, which
+    /// is not the same as no voice.
+    nonisolated static func voice(_ x: [Float], rate: Double) -> [Float]? {
         let seconds = Int(Double(x.count) / rate)
         guard seconds > 3, let format = AVAudioFormat(standardFormatWithSampleRate: rate, channels: 1),
-              let request = try? SNClassifySoundRequest(classifierIdentifier: .version1) else { return [] }
+              let request = try? SNClassifySoundRequest(classifierIdentifier: .version1) else { return nil }
         request.windowDuration = CMTime(seconds: 3, preferredTimescale: 1000)
         request.overlapFactor = 0.5
         let analyzer = SNAudioStreamAnalyzer(format: format)
         let heard = Heard()
-        guard (try? analyzer.add(request, withObserver: heard)) != nil else { return [] }
+        guard (try? analyzer.add(request, withObserver: heard)) != nil else { return nil }
         var pos = 0
         while pos < x.count {
             let k = min(Int(rate), x.count - pos)
@@ -77,6 +79,7 @@ enum Listen {
             pos += k
         }
         analyzer.completeAnalysis()
+        guard !heard.windows.isEmpty else { return nil }
         // Each second gets the mean of the windows around its middle.
         var sum = [Float](repeating: 0, count: seconds), count = sum
         for w in heard.windows {

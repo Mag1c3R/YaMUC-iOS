@@ -145,11 +145,19 @@ struct PlayerLayer: View {
             let start = mini.isEmpty ? CGRect(x: 16, y: g.size.height - 140, width: g.size.width - 32, height: 56) : mini
             let card = open ? full.offsetBy(dx: 0, dy: drag) : start
             let shape = RoundedRectangle(cornerRadius: open ? 44 : start.height < 52 ? start.height / 2 : 22, style: .continuous)
+            let style: MiniRow.Style = start.height < 52 ? (start.width < 260 ? .inline : .bar) : .card
+            // Where the cover lands. The probe has no frame while the bar is between hosts (just after coming back
+            // to the app, or while it folds), and the cover then flew to the top corner: it lands where the mini
+            // row puts its cover instead.
+            let land = Self.landing(miniCover, in: start, style: style)
             ZStack(alignment: .topLeading) {
                 Color.black.opacity(open ? 0.5 * max(0, 1 - drag / 600) : 0)
                 Color.clear
                     .frame(width: card.width, height: card.height)
                     .glass(shape)
+                    // On the system bar the bar draws its own capsule: ours fades in the last part of the landing,
+                    // else the two outlines showed for a moment as a double line.
+                    .modifier(LandingFade(open: open ? 1 : 0, fades: style != .card))
                     .overlay(shape.fill(Theme.background).opacity(open ? 1 : 0))
                     .offset(x: card.minX, y: card.minY)
                 ZStack(alignment: .topLeading) {
@@ -161,7 +169,7 @@ struct PlayerLayer: View {
                         .opacity(open ? 1 : 0)
                     if let t = app.player.current {
                         // On the system tab bar the mini player is a thin capsule (narrower when the bar is folded).
-                        MiniRow(track: t, showCover: !hero, style: start.height < 52 ? (start.width < 260 ? .inline : .bar) : .card)
+                        MiniRow(track: t, showCover: !hero, style: style)
                             .frame(width: start.width, height: start.height)
                             .offset(x: card.minX, y: card.minY)
                             .opacity(open ? 0 : 1)
@@ -171,13 +179,13 @@ struct PlayerLayer: View {
                 .frame(width: full.width, height: full.height, alignment: .topLeading)
                 .mask(alignment: .topLeading) { shape.frame(width: card.width, height: card.height).offset(x: card.minX, y: card.minY) }
                 if hero, let t = app.player.current, let c = coverFrame {
-                    let r = open ? c.offsetBy(dx: 0, dy: drag) : miniCover
+                    let r = open ? c.offsetBy(dx: 0, dy: drag) : land
                     CoverView(uri: t.coverUri, size: 360, radius: 0)
                         .scaleEffect(r.width / 360)
                         .frame(width: r.width, height: r.height)
                         // The mini player's own corner when landing (7 on the thin bar, 14 on the card), else a 28pt
                         // cover with a 14pt corner reads as a circle until the mini player's cover takes over.
-                        .clipShape(RoundedRectangle(cornerRadius: open ? 14 : (miniCover.width >= 40 ? 14 : 7), style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: open ? 14 : (land.width >= 40 ? 14 : 7), style: .continuous))
                         .shadow(color: .black.opacity(open ? 0.6 : 0), radius: 24, y: 12)
                         .offset(x: r.minX, y: r.minY)
                         .allowsHitTesting(false)
@@ -187,6 +195,23 @@ struct PlayerLayer: View {
         }
         .ignoresSafeArea()
         .allowsHitTesting(open)
+    }
+
+    /// The mini row's cover in the window: the probe's when it is inside the mini player, else where MiniRow lays it out.
+    static func landing(_ probe: CGRect, in start: CGRect, style: MiniRow.Style) -> CGRect {
+        if !probe.isEmpty, start.insetBy(dx: -8, dy: -8).contains(CGPoint(x: probe.midX, y: probe.midY)) { return probe }
+        let (side, lead): (CGFloat, CGFloat) = switch style { case .card: (42, 8); case .bar: (32, 14); case .inline: (28, 12) }
+        return CGRect(x: start.minX + lead, y: start.midY - side / 2, width: side, height: side)
+    }
+}
+
+/// Keeps the card's glass whole while it shrinks and fades it only in the last fifth of the way into the bar.
+private struct LandingFade: ViewModifier, Animatable {
+    var open: Double
+    let fades: Bool
+    var animatableData: Double { get { open } set { open = newValue } }
+    func body(content: Content) -> some View {
+        content.opacity(fades ? min(1, max(0, open) * 5) : 1)
     }
 }
 

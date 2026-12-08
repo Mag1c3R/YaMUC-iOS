@@ -107,13 +107,23 @@ struct CoverView: View {
 
 /// Covers seen once stay in memory, so the same cover elsewhere (the player's flying cover, the mini
 /// player, a list) is there at once instead of showing a placeholder while it loads again.
+@MainActor
 enum ImageMemory {
     static let cache: NSCache<NSURL, UIImage> = { let c = NSCache<NSURL, UIImage>(); c.totalCostLimit = 48 << 20; return c }()
+    /// One download per address: the cover, the blurred backdrop and the flying cover ask for the same one at once.
+    private static var loading: [URL: Task<UIImage?, Never>] = [:]
     static func image(_ url: URL) -> UIImage? { cache.object(forKey: url as NSURL) }
     static func load(_ url: URL) async -> UIImage? {
         if let i = image(url) { return i }
-        guard let (data, _) = try? await URLSession.shared.data(from: url), let i = UIImage(data: data) else { return nil }
-        cache.setObject(i, forKey: url as NSURL, cost: data.count)
+        if let t = loading[url] { return await t.value }
+        let t = Task<UIImage?, Never> {
+            guard let (data, _) = try? await URLSession.shared.data(from: url), let i = UIImage(data: data) else { return nil }
+            cache.setObject(i, forKey: url as NSURL, cost: data.count)
+            return i
+        }
+        loading[url] = t
+        let i = await t.value
+        loading[url] = nil
         return i
     }
 }
@@ -129,8 +139,16 @@ struct CachedImage<Placeholder: View>: View {
             if let ready { Image(uiImage: ready).resizable().scaledToFill() } else { placeholder() }
         }
         .task(id: url) {
-            guard let url, ImageMemory.image(url) == nil, let i = await ImageMemory.load(url) else { return }
-            loaded = (url, i)
+            guard let url else { return }
+            // A download that fails is tried again. A track that changes while the app is in the background starts
+            // its cover's download there, and the system cuts it off; one try left the full player's cover a
+            // placeholder for good, even once the same picture had come in for the backdrop behind it.
+            var wait: UInt64 = 1
+            while !Task.isCancelled {
+                if let i = await ImageMemory.load(url) { loaded = (url, i); return }
+                try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
+                wait = min(wait * 2, 30)
+            }
         }
     }
 }

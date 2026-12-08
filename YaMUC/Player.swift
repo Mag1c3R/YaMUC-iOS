@@ -869,7 +869,7 @@ final class Player {
         // Where both sing over each other (in steps of half a second, on this track): this one's voice goes down there.
         // `inTime` maps this track's time to the next one's.
         func duckWindow(_ a: Double, _ b: Double, _ inTime: (Double) -> Double) -> (Double, Double)? {
-            guard let o = out, let i = inn else { return nil }
+            guard let o = out, let i = inn, o.voiceKnown, i.voiceKnown else { return nil }
             var w: (Double, Double)?
             var p = a
             while p < b { if o.voiced(p) && i.voiced(inTime(p)) { w = (w?.0 ?? p, min(b, p + 1)) }; p += 0.5 }
@@ -922,6 +922,9 @@ final class Player {
         // Android's. Pop that ends on its own fades instead; rock and acoustic music always does.
         func fallback(_ why: String, _ best: Double? = nil) -> MixPlan {
             guard let o = out, o.hasGrid else { return fade(why) }
+            // Without the next track's analysis its entry (a downbeat, the drop, the silence before its first sound)
+            // is not known: a cut would land on a guess. It fades.
+            guard inn != nil else { return fade("next track not analysed; \(why)") }
             // A cut counts bars of four beats: a waltz (on either side) fades instead.
             if o.meter != 4 || (inn?.meter ?? 4) != 4 { return fade("time signature \(o.meter)/4 and \(inn?.meter ?? 4)/4; \(why)") }
             if cls <= .rock { return fade("\(cls.name) music is not cut; \(why)") }
@@ -931,13 +934,13 @@ final class Player {
             let unit = sure ? 8 * bar : 4 * bar
             let x0 = sure ? o.phraseAtOrBefore(outEnd) : o.barAtOrBefore(outEnd)
             // Not in the middle of a sung line: up to two phrases earlier while a voice runs over the cut, else the
-            // nearest bar before it where the voice rests.
+            // nearest bar before it where the voice rests. The voice not known: the last phrase start, as it is.
             var x = x0, shift = 0
             let phrases = (0...2).map { x0 - Double($0) * unit }
             let tries = phrases + (1...15).map { x0 - Double($0) * bar }.filter { b in !phrases.contains { abs(b - $0) < 0.001 } }
             for (k, c) in tries.enumerated() {
                 if c - 4 * bar < earliest { continue }
-                if !o.voiced(c - 0.6) && !o.voiced(c + 0.3) { x = c; shift = k; break }
+                if !o.voiceKnown || (!o.voiced(c - 0.6) && !o.voiced(c + 0.3)) { x = c; shift = k; break }
             }
             if x - 4 * bar < earliest { return fade(why) }
             let end = min(x + 2 * bar, d - 0.3)
@@ -950,7 +953,7 @@ final class Player {
                 else { nextStart = i.barAtOrAfter(i.firstSound) }
             }
             NSLog("YMUC automix plan: %@", "\(cur)→\(next) DJ cut \(String(format: "%.2f", x)) (filter from \(String(format: "%.2f", x - 4 * bar)), \(fx.rawValue) out to \(String(format: "%.2f", end))) " +
-                  "phrase \(o.onPhrase(x)), try \(shift), voice at cut \(o.voiced(x - 0.6) || o.voiced(x + 0.3)); next from \(String(format: "%.2f", nextStart)) " +
+                  "phrase \(o.onPhrase(x)), try \(shift), voice at cut \(o.voiceKnown ? "\(o.voiced(x - 0.6) || o.voiced(x + 0.3))" : "unknown"); next from \(String(format: "%.2f", nextStart)) " +
                   "(\(entry)), trim in \(String(format: "%.1f", trimIn)) dB; \(genreNote) — \(why)\(best.map { String(format: " (best blend %.2f)", $0) } ?? "")")
             return MixPlan(current: cur, next: next, kind: .automix, duration: d, start: x - 4 * bar, swap: x, end: end, nextStart: nextStart, inAt: x,
                            rate: 1, beat: o.beat, aligned: false, style: .dj, trimIn: trimIn, fx: fx)
@@ -975,15 +978,11 @@ final class Player {
         let nbar = 4 * i.beat
         // The swap (the basses change places) goes on the last phrase start before the end of the music.
         let swap0 = o.phraseSure >= 0.15 ? o.phraseAtOrBefore(outEnd) : o.barAtOrBefore(outEnd)
-        // How steadily both beats hold where they would overlap: a shaky one gets the shortest blend, an unsteady
-        // one none (the beats would drift apart).
-        let fits = [o.beatFit(swap0 - 32 * bar, swap0), i.beatFit(drop, drop + 32 * nbar)]
-        let fit = fits.compactMap { $0 }.min()
-        let fitNote = "beat fit \(fits.map { $0.map { String(format: "%.2f", $0) } ?? "-" }.joined(separator: "/"))"
-        if let fit, fit < 0.45 { return fallback("unsteady beat (\(fitNote))") }
-        // Genres a step apart (pop and rap, rock and pop: under 0.7 on the tree) get the shorter blend only, as a shaky beat.
+        // Genres a step apart (pop and rap, rock and pop: under 0.7 on the tree) get the shorter blend only.
         let shortGenre = genreFit < 0.7
-        let leads = (fit ?? 1) < 0.65 || shortGenre ? [cls.leads.last!] : cls.leads
+        let leads = shortGenre ? [cls.leads.last!] : cls.leads
+        // Both voices listened for: else the voice rules give nothing (neither a bonus nor a penalty).
+        let voiceKnown = o.voiceKnown && i.voiceKnown
 
         // Where the basses may swap: the last phrase start before the end of the music (or up to two phrases
         // earlier), and the last section change if it is elsewhere.
@@ -996,11 +995,13 @@ final class Player {
         for a in [drop, drop + 8 * nbar, drop - 8 * nbar] where a >= first && !anchors.contains(where: { abs($0.at - a) < 0.05 }) { anchors.append((a, false)) }
 
         struct Cand { let shift: Int, lead: Int; let start: Double, swap: Double, end: Double; var nextStart: Double; let hardMid: Bool
-                      let midFrom: Double, midTo: Double; var rate: Double; let score: Double; let parts: String; let where_: String }
+                      let midFrom: Double, midTo: Double; var rate: Double; let score: Double; let parts: String; let where_: String; let fit: String }
         var cands: [Cand] = []
         // Bars cut short: a lead over a stretch where this track's beat drops out (a break, a wandering tempo) is not
         // taken; only the shorter ones after it, if any.
         var skipped: [String] = []
+        // Beats that do not hold over the mix itself (see below).
+        var unsteady: [String] = []
         for sw in swaps {
             for lead in leads {
                 let swap = sw.at, shift = sw.shift
@@ -1019,13 +1020,28 @@ final class Player {
                     let landed = nextStart + (swap - start) * ratio0
                     let ns = nextStart
                     func inTime(_ p: Double) -> Double { ns + (p - start) * ratio0 }
+                    // How steadily the beats hold where both are heard: this track from the mix start to its end, the
+                    // next one over the same stretch on its own time. Unsteady (under 0.45, the beats would drift
+                    // apart): not taken; shaky (under 0.65): only the shortest lead. Not measurable: no limit.
+                    let fo = o.beatFit(start, end), fi = i.beatFit(inTime(start), inTime(end))
+                    let fitText = [fo, fi].map { $0.map { String(format: "%.2f", $0) } ?? "-" }.joined(separator: "/")
+                    if let f = [fo, fi].compactMap({ $0 }).min(), f < 0.45 || (f < 0.65 && lead != cls.leads.last!) {
+                        unsteady.append(String(format: "%d bars to %.1f (%@)", lead, swap, fitText))
+                        // O1, for the log only: what the split measures say where beatFit turned the plan down.
+                        if unsteady.count <= 4 {
+                            let so = o.gridStats(start, end), si = i.gridStats(inTime(start), inTime(end))
+                            NSLog("YMUC automix O1: %@", String(format: "%d bars to %.1f turned down by beat fit %@ (%@); O1 would: %@; out %@; in %@",
+                                  lead, swap, fitText, f < 0.45 ? "reject" : "short only", Features.o1Verdict(so, si), Features.o1Note(so), Features.o1Note(si)))
+                        }
+                        continue
+                    }
                     for hard in [false, true] {
                         let m = o.barAtOrBefore(start + len / 2 + bar / 2)
                         let midFrom = hard ? m - beat / 2 : start + 0.35 * len
                         let midTo = hard ? m + beat / 2 : start + 0.65 * len
-                        // Tempo: how far it rides, and whether both beats were steady.
+                        // Tempo: how far it rides. (How steady the beats are is the beat fit's alone, above.)
                         let tq = 1 - abs(log(ratio0)) / log(1 + maxStretch)
-                        let t = (0.5 + 0.5 * tq) * (o.steady && i.steady ? 1 : 0.6)
+                        let t = 0.5 + 0.5 * tq
                         // Keys: only where both tracks' notes are heard together. A clean mid swap keeps them apart.
                         var h: Double?
                         // Keys that do not go together count for nothing where one of the two has hardly any notes
@@ -1039,7 +1055,7 @@ final class Player {
                         var v = 0.0
                         if !hard { var p = midFrom; while p < midTo { if o.voiced(p) && i.voiced(inTime(p)) { v += 0.5 }; p += 0.5 } }
                         else { var p = m - 1; while p < m + 1 { if o.voiced(p) { v += 0.25 }; if i.voiced(inTime(p)) { v += 0.25 }; p += 0.5 } }
-                        let vs = 1 - min(1, v / 3)
+                        let vs = voiceKnown ? 1 - min(1, v / 3) : 0.75
                         // Phrases: the swap on this track's phrase (or section) and the next one landing on its own.
                         let ph = 0.5 * (sw.section || o.onPhrase(swap) ? 1 : 0.5) + 0.5 * (anchor.section || i.onPhrase(landed) ? 1 : 0.5)
                         let bars = (end - start) / bar
@@ -1050,62 +1066,75 @@ final class Player {
                         let trend = o.level(swap - 4 * bar, swap).flatMap { a in o.level(start - 4 * bar, start).map { a - $0 } } ?? 0
                         let tr = 0.04 * min(1, max(-1, -trend / 6))
                         // A voice leading in: the next track sings while its mids are still down (only a hiss of it is
-                        // heard over this one): up to −0.08 for 4 s of it.
+                        // heard over this one): up to −0.08 for 4 s of it. It ends where `voices` starts counting (the
+                        // mids' crossfade, or a second before a cut on a beat), so no second counts twice.
                         var lv = 0.0
-                        do { var p = start; let upAt = hard ? m - beat / 2 : midFrom; while p < upAt { if i.voiced(inTime(p)) { lv += 0.5 }; p += 0.5 } }
+                        if voiceKnown { var p = start; let upAt = hard ? m - 1 : midFrom; while p < upAt { if i.voiced(inTime(p)) { lv += 0.5 }; p += 0.5 } }
                         let lead_ = 0.08 * min(1, lv / 4)
-                        let score = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov + sec - 0.04 * Double(shift) + tr - lead_
+                        // The score: the base (0.20…1.00) and then every adjustment once (−0.20…+0.10), 0.00…1.10 in all.
+                        let base = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov
+                        let score = base + sec - 0.04 * Double(shift) + tr - lead_
                         let parts = String(format: "tempo %.2f keys %.2f(%@) voices %.2f(%.1fs) phrase %.2f overlap %.2f sections %.2f trend %+.1fdB(%+.2f) lead voice %.1fs(-%.2f)",
                                            t, hs, h.map { String(format: "%.2f", $0) } ?? "-", vs, v, ph, ov, sec, trend, tr, lv, lead_)
                         cands.append(Cand(shift: shift, lead: lead, start: start, swap: swap, end: end, nextStart: nextStart, hardMid: hard,
                                           midFrom: midFrom, midTo: midTo, rate: ratio0, score: score, parts: parts,
-                                          where_: "\(sw.section ? "section" : "phrase") swap, next on \(anchor.section ? "its first section" : abs(anchor.at - drop) < 0.05 ? "its drop" : "a phrase by its drop")"))
+                                          where_: "\(sw.section ? "section" : "phrase") swap, next on \(anchor.section ? "its first section" : abs(anchor.at - drop) < 0.05 ? "its drop" : "a phrase by its drop")",
+                                          fit: fitText))
                     }
                 }
             }
         }
         let skipNote = skipped.isEmpty ? "" : "; skipped beats cut: " + skipped.joined(separator: ", ")
-        guard !cands.isEmpty else { return fallback("no room for \(leads.last!) bars\(skipNote)") }
-        cands.sort { $0.score > $1.score }
-        // Beats checked: the onsets of both, laid on each other. Confirmed, any offset and slow drift are put right and
-        // the drift must stay within 25 ms; too faint to tell (rap, vocals over little drums), the plan loses 0.10.
-        // Of the plans that pass, one within 0.06 of the best is taken by a draw weighted to the better ones, fixed
-        // by the pair of tracks: the same two tracks always mix the same way, others not always alike.
-        var ok: [(c: Cand, score: Double, note: String, sure: Bool)] = []
-        for var c in cands.prefix(8) {
-            if c.score < confidenceMin { break }
-            if let top = ok.map(\.score).max(), c.score < top - 0.06 { break }
+        let unsteadyNote = unsteady.isEmpty ? "" : "; unsteady beat: " + unsteady.prefix(4).joined(separator: ", ") + (unsteady.count > 4 ? " and \(unsteady.count - 4) more" : "")
+        guard let top = cands.map(\.score).max() else {
+            return fallback(unsteady.isEmpty ? "no room for \(leads.last!) bars\(skipNote)" : "unsteady beat\(unsteadyNote)\(skipNote)")
+        }
+        // The threshold, once, on the final scores: 0.55 and within 0.06 of the best; the 8 best of those go on.
+        let passed = cands.filter { $0.score >= confidenceMin && $0.score >= top - 0.06 }.sorted { $0.score > $1.score }.prefix(8)
+        guard !passed.isEmpty else { return fallback("low score", top) }
+        // Beats checked: the onsets of both, laid on each other. This never changes a score. Confirmed: any offset
+        // and slow drift are put right, a drift over 25 ms rules the plan out. Too faint to tell (rap, vocals over
+        // little drums): not checked, which says nothing against the beat; such plans only come after checked ones.
+        var ok: [(c: Cand, note: String, sure: Bool)] = []
+        // O1, for the log only: the split measures over a plan's overlap, both tracks, next to its beat fit and how
+        // its beats were checked.
+        func o1Log(_ c: Cand, _ what: String) {
+            let so = o.gridStats(c.start, c.end), si = i.gridStats(c.nextStart, c.nextStart + (c.end - c.start) * c.rate)
+            NSLog("YMUC automix O1: %@", String(format: "%@ %d bars to %.1f score %.2f, beat fit %@; O1 would: %@; out %@; in %@",
+                  what, c.lead, c.swap, c.score, c.fit, Features.o1Verdict(so, si), Features.o1Note(so), Features.o1Note(si)))
+        }
+        for var c in passed {
             let s = sync(o, i, start: c.start, swap: c.swap, nextStart: c.nextStart, rate: c.rate, beat: beat)
+            o1Log(c, !s.sure ? "not checked" : s.drift > 0.025 ? String(format: "drift %.0f ms", s.drift * 1000) : String(format: "confirmed, drift %.0f ms", s.drift * 1000))
             if !s.sure {
-                let sc = c.score - 0.10
-                NSLog("YMUC automix: candidate %.2f beats unconfirmed (peak %.1fσ), counts as %.2f", c.score, s.z, sc)
-                if sc >= confidenceMin { ok.append((c, sc, String(format: "beats unconfirmed (peak %.1fσ), score %.2f", s.z, sc), false)) }
-                continue
+                ok.append((c, String(format: "beats not checked (peak %.1fσ)", s.z), false)); continue
             }
             if s.drift > 0.025 { NSLog("YMUC automix: candidate %.2f rejected, beats drift %.0f ms", c.score, s.drift * 1000); continue }
             let r = c.rate * (1 + s.slope)
             if abs(log(r)) > log(1 + maxStretch) { continue }
             c.rate = r; c.nextStart += s.offset * r
-            ok.append((c, c.score, String(format: "beats confirmed (peak %.1fσ): offset %.0f ms, drift %.0f ms fixed", s.z, s.offset * 1000, s.drift * 1000), true))
+            ok.append((c, String(format: "beats confirmed (peak %.1fσ): offset %.0f ms, drift %.0f ms fixed", s.z, s.offset * 1000, s.drift * 1000), true))
         }
-        guard let top = ok.map(\.score).max() else { return fallback(cands[0].score < confidenceMin ? "low score" : "beats do not meet", cands[0].score) }
+        guard !ok.isEmpty else { return fallback("beats do not meet", top) }
         // As Apple's planner: beatmatched plans first (beats confirmed), if there are any; a draw only among plans
         // scored well enough (below 0.75 the best one is taken); and the draw goes over the plans laid out by their
         // shape (longest first, then the latest swap), not by their scores, so that the two apps, whose scores differ
         // a little, still draw the same shape for the same pair.
         let sure = ok.contains { $0.sure }
         let preferred = ok.filter { $0.sure == sure }
-        let best0 = preferred.map(\.score).max()!
-        var pool = preferred.filter { $0.score >= best0 - 0.06 }
+        let best0 = preferred.map(\.c.score).max()!
+        var pool = preferred.filter { $0.c.score >= best0 - 0.06 }
         var drawn = "best"
         if best0 >= 0.75 && pool.count > 1 {
             pool.sort { ($0.c.lead, -$0.c.shift, $0.c.swap, $0.c.hardMid ? 0 : 1) > ($1.c.lead, -$1.c.shift, $1.c.swap, $1.c.hardMid ? 0 : 1) }
             drawn = "drawn"
-        } else { pool.sort { $0.score > $1.score } }
-        let weights = pool.map { exp(($0.score - best0) / 0.03) }
+        } else { pool.sort { $0.c.score > $1.c.score } }
+        let weights = pool.map { exp(($0.c.score - best0) / 0.03) }
         var u = drawn == "best" ? 0 : seed(cur, next, "pick") * weights.reduce(0, +), k = 0
         while k < pool.count - 1 && u >= weights[k] { u -= weights[k]; k += 1 }
-        let (c, best, syncNote, _) = pool[k]
+        let (c, syncNote, _) = pool[k]
+        let best = c.score
+        o1Log(c, "chosen \(cur)→\(next) (\(sure ? "confirmed" : "not checked"))")
         // The voice duck only where both mids are up: before, the next one's voice is not heard (its mids are down);
         // after, this one's are gone. A mid swap on a beat leaves nothing to duck.
         let duck = c.hardMid ? nil : duckWindow(c.midFrom, c.midTo) { c.nextStart + ($0 - c.start) * c.rate }
@@ -1113,8 +1142,8 @@ final class Player {
         NSLog("YMUC automix plan: %@", "\(cur)→\(next) BLEND mix \(String(format: "%.1f-%.1f", c.start, c.end)) overlap \(String(format: "%.1f", c.end - c.start)) s " +
               "(\(Int(((c.end - c.start) / bar).rounded())) bars, lead \(c.lead)) swap \(String(format: "%.2f", c.swap)) (phrase \(o.onPhrase(c.swap)), \(c.shift) earlier; \(c.where_)) " +
               "mids \(c.hardMid ? "cut on a beat" : "crossfade") next from \(String(format: "%.2f", c.nextStart)) ratio \(String(format: "%.3f", c.rate)) " +
-              "trim in \(String(format: "%.1f", trimIn)) out \(String(format: "%.1f", trimOut)) dB score \(String(format: "%.2f", best)) (\(drawn) \(k + 1) of \(pool.count)\(sure ? "" : ", none beatmatched")): \(c.parts); \(syncNote); \(fitNote); \(genreNote)\(shortGenre ? ", shorter blend" : ""); " +
-              "\(meterNote); style \(flavor), echo \(String(format: "%.2f", MixScript.echo(beat))) s, voice duck \(duckNote(duck))\(skipNote)")
+              "trim in \(String(format: "%.1f", trimIn)) out \(String(format: "%.1f", trimOut)) dB score \(String(format: "%.2f", best)) (\(drawn) \(k + 1) of \(pool.count)\(sure ? "" : ", none beatmatched")): \(c.parts); \(syncNote); beat fit \(c.fit); \(genreNote)\(shortGenre ? ", shorter blend" : ""); " +
+              "\(meterNote); style \(flavor), echo \(String(format: "%.2f", MixScript.echo(beat))) s, voice duck \(duckNote(duck))\(voiceKnown ? "" : " (voice unknown)")\(skipNote)\(unsteadyNote)")
         var p = MixPlan(current: cur, next: next, kind: .automix, duration: d, start: c.start, swap: c.swap, end: c.end, nextStart: c.nextStart, inAt: c.start,
                         rate: Float(c.rate), beat: beat, aligned: true, style: .blend, outSpeed: Float(1 / c.rate), midFrom: c.midFrom, midTo: c.midTo,
                         trimIn: trimIn, trimOut: trimOut)
