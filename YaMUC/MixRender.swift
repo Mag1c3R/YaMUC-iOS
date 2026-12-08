@@ -126,12 +126,11 @@ struct MixScript: Sendable {
                 case .echo:
                     o.knobs.highPassHz = Float(40 * pow(30, f)); o.knobs.echoSend = 0.5 * last; o.knobs.dry = 1 - 0.2 * last
                 case .repeater:
-                    // A roll over the last bar: the last beat loops for two beats, then its second half (eighths) for
-                    // the last two. It never goes faster: shorter slices stutter. A half under 0.18 s (over 166 BPM)
-                    // stays a whole beat.
+                    // A loop on the last bar only: the half bar just played (two beats) plays twice up to the cut. A
+                    // half bar over 1.2 s (under 100 BPM) loops a beat instead. One slice, no speeding up.
                     o.knobs.highPassHz = Float(40 * pow(15, f))
                     let q = Int(floor((pos - (swap - bar)) / beat + 1e-6))
-                    if q >= 0 { o.knobs.repeatSec = Float(q >= 2 && beat / 2 >= 0.18 ? beat / 2 : beat) }
+                    if q >= 0 { o.knobs.repeatSec = Float(2 * beat <= 1.2 ? 2 * beat : beat) }
                     if q >= 3 { o.knobs.echoSend = 0.35 }
                 case .tapeStop:
                     // The tape slows to a stop over the last two beats; the filter only thins it a little before.

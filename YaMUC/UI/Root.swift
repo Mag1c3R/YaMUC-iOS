@@ -75,7 +75,7 @@ struct RootView: View {
     /// the right; scrolling up unfolds it.
     @available(iOS 26.1, *)
     private var systemTabs: some View {
-        TabView(selection: Binding(get: { tab }, set: { select($0) })) {
+        TabView(selection: Binding(get: { tab }, set: { Haptics.tap(); select($0) })) {
             ForEach(tabs) { t in
                 // Icons only, as asked; the title stays for VoiceOver.
                 if t.id == searchTab {

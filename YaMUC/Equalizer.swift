@@ -128,7 +128,7 @@ final class EQProcessor {
     private var echo: [[Float]] = []
     private var echoAt = 0
     private var echoEnergy: Float = 0
-    /// The DJ effects' memory: the last 2 seconds of the track as it leaves the filter, the slice a beat repeat loops
+    /// The DJ effects' memory: the last 4 seconds of the track as it leaves the filter, the slice a beat repeat loops
     /// (where it starts in that memory, its length and how far it has played), where a tape stop reads (it falls
     /// behind as the tape slows) and how far the gate has walked and how open it is, per channel.
     private var cap: [[Float]] = []
@@ -155,7 +155,7 @@ final class EQProcessor {
         hpCoef = Self.highPass(hz: Double(cur.highPassHz), rate: sampleRate)
         echo = Array(repeating: [Float](repeating: 0, count: Int(sampleRate * 1.6)), count: channels)
         echoAt = 0
-        cap = Array(repeating: [Float](repeating: 0, count: Int(sampleRate * 2)), count: channels)
+        cap = Array(repeating: [Float](repeating: 0, count: Int(sampleRate * 4)), count: channels)
         capAt = 0; repLen = 0; repMix = 0; tapeOn = false; gateLen = 0
         gateGain = Array(repeating: 1, count: channels)
         version = -1

@@ -413,7 +413,7 @@ private struct OptionCarousel: View {
             settle?.cancel()
             settle = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 350_000_000)
-                if !Task.isCancelled { Haptics.tap(); pick(new) }
+                if !Task.isCancelled { pick(new) }
                 settle = nil
             }
         }
