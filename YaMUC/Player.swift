@@ -343,6 +343,25 @@ final class Player {
         }
     }
 
+    /// A seek in the next track during a mix (after the swap the screen shows it): the mix is called off and the next
+    /// track takes over at once, at its own tempo and level, from that place. Before the swap `seek` calls it off on
+    /// the playing track.
+    func seekNext(_ seconds: Double) {
+        guard mixing, let sp = spare else { seek(seconds); return }
+        let wasPlaying = renderLive ? (mixDeck?.rate ?? 0) != 0 : avp.rate != 0
+        NSLog("YMUC mix: stopped (seek in the next track to %.1f)", seconds)
+        if renderLive { mixDeck?.pause() }
+        sp.player.pause()
+        items[ObjectIdentifier(sp.item)]?.knob.restAll()
+        sp.player.volume = 1
+        sp.player.automaticallyWaitsToMinimizeStalling = true
+        handOver()
+        holdUntil = .distantPast; publish(nil)
+        seek(seconds)
+        if wasPlaying { avp.play() }
+        playing = wasPlaying
+    }
+
     func toggleShuffle() {
         shuffle.toggle()
         guard let cur = current else { return }

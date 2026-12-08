@@ -316,9 +316,10 @@ struct FullPlayer: View {
                     }()
                     SeekBar(value: duration > 0 ? (scrubbing ?? position) / duration : 0, badge: badge,
                             elapsed: formatDuration(Int64((scrubbing ?? position) * 1000)), total: formatDuration(Int64(duration * 1000))) { f in
-                        if !mixing { scrubbing = f * duration }
+                        scrubbing = f * duration
                     } onDone: {
-                        if let s = scrubbing { p.seek(s) }
+                        // During a mix a seek calls it off: in the track the screen shows (the next one after the swap).
+                        if let s = scrubbing { if nextShown != nil { p.seekNext(s) } else { p.seek(s) } }
                         scrubbing = nil
                     }
                 }
