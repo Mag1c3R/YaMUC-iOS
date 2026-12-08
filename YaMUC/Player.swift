@@ -124,8 +124,6 @@ final class Player {
         /// Where the next track is cued, and when (on the playing track) it starts to play.
         let nextStart: Double, inAt: Double
         let rate: Float, beat: Double, aligned: Bool, style: MixStyle
-        /// This track's speed once it has reached the next one's tempo.
-        var outSpeed: Float = 1
         /// The mids change over between these (a beat apart: a clean swap, for clashing keys).
         var midFrom: Double = 0, midTo: Double = 0
         /// The next track's level and this one's during the mix, dB, so that both sound as loud.
@@ -137,6 +135,10 @@ final class Player {
         var flavor: MixScript.Flavor = .plain
         var echoSec: Double = 0.5
         var duckFrom: Double = 0, duckTo: Double = 0
+        /// Beat pins (see `MixScript.Pin`): only a rendered mix follows them.
+        var pins: [MixScript.Pin] = []
+        /// The next track's tempo back to its own (see `MixScript.relFrom`).
+        var relFrom: Double = 0, relLen: Double = 0
         var length: Double { max(0.001, end - start) }
         var label: String {
             switch style {
@@ -146,9 +148,9 @@ final class Player {
         }
         var key: String { "\(current)>\(next):\(kind.rawValue):\(start)" }
         var script: MixScript {
-            MixScript(start: start, swap: swap, end: end, inAt: inAt, nextStart: nextStart, beat: beat, rate: rate, outSpeed: outSpeed,
+            MixScript(start: start, swap: swap, end: end, inAt: inAt, nextStart: nextStart, beat: beat, rate: rate,
                       style: style == .blend ? .blend : style == .dj ? .dj : .fade, midFrom: midFrom, midTo: midTo, trimIn: trimIn, trimOut: trimOut,
-                      fx: fx, fadeShape: fadeShape, flavor: flavor, echoSec: echoSec, duckFrom: duckFrom, duckTo: duckTo)
+                      fx: fx, fadeShape: fadeShape, flavor: flavor, echoSec: echoSec, duckFrom: duckFrom, duckTo: duckTo, pins: pins, relFrom: relFrom, relLen: relLen)
         }
         /// The mix is rendered ahead (the tempo glides); a crossfade plays live.
         var rendered: Bool { kind == .automix }
@@ -1135,6 +1137,10 @@ final class Player {
         let (c, syncNote, _) = pool[k]
         let best = c.score
         o1Log(c, "chosen \(cur)→\(next) (\(sure ? "confirmed" : "not checked"))")
+        // Beats confirmed: each bar of the mix pinned (see `pins`). Not checked: the offset is not known well enough
+        // to pin anything.
+        let pinned = sure ? pins(o, i, start: c.start, end: c.end, nextStart: c.nextStart, rate: c.rate, beat: beat)
+                          : (pins: [], note: "beat pins: none (beats not checked)")
         // The voice duck only where both mids are up: before, the next one's voice is not heard (its mids are down);
         // after, this one's are gone. A mid swap on a beat leaves nothing to duck.
         let duck = c.hardMid ? nil : duckWindow(c.midFrom, c.midTo) { c.nextStart + ($0 - c.start) * c.rate }
@@ -1142,13 +1148,110 @@ final class Player {
         NSLog("YMUC automix plan: %@", "\(cur)→\(next) BLEND mix \(String(format: "%.1f-%.1f", c.start, c.end)) overlap \(String(format: "%.1f", c.end - c.start)) s " +
               "(\(Int(((c.end - c.start) / bar).rounded())) bars, lead \(c.lead)) swap \(String(format: "%.2f", c.swap)) (phrase \(o.onPhrase(c.swap)), \(c.shift) earlier; \(c.where_)) " +
               "mids \(c.hardMid ? "cut on a beat" : "crossfade") next from \(String(format: "%.2f", c.nextStart)) ratio \(String(format: "%.3f", c.rate)) " +
-              "trim in \(String(format: "%.1f", trimIn)) out \(String(format: "%.1f", trimOut)) dB score \(String(format: "%.2f", best)) (\(drawn) \(k + 1) of \(pool.count)\(sure ? "" : ", none beatmatched")): \(c.parts); \(syncNote); beat fit \(c.fit); \(genreNote)\(shortGenre ? ", shorter blend" : ""); " +
+              "trim in \(String(format: "%.1f", trimIn)) out \(String(format: "%.1f", trimOut)) dB score \(String(format: "%.2f", best)) (\(drawn) \(k + 1) of \(pool.count)\(sure ? "" : ", none beatmatched")): \(c.parts); \(syncNote); \(pinned.note); beat fit \(c.fit); \(genreNote)\(shortGenre ? ", shorter blend" : ""); " +
               "\(meterNote); style \(flavor), echo \(String(format: "%.2f", MixScript.echo(beat))) s, voice duck \(duckNote(duck))\(voiceKnown ? "" : " (voice unknown)")\(skipNote)\(unsteadyNote)")
         var p = MixPlan(current: cur, next: next, kind: .automix, duration: d, start: c.start, swap: c.swap, end: c.end, nextStart: c.nextStart, inAt: c.start,
-                        rate: Float(c.rate), beat: beat, aligned: true, style: .blend, outSpeed: Float(1 / c.rate), midFrom: c.midFrom, midTo: c.midTo,
+                        rate: Float(c.rate), beat: beat, aligned: true, style: .blend, midFrom: c.midFrom, midTo: c.midTo,
                         trimIn: trimIn, trimOut: trimOut)
         p.flavor = flavor; p.echoSec = MixScript.echo(beat); p.duckFrom = duck?.0 ?? 0; p.duckTo = duck?.1 ?? 0
+        p.pins = pinned.pins
+        let rel = release(i, from: c.nextStart + (c.end - c.start) * c.rate, rate: c.rate, voiceKnown: i.voiceKnown)
+        p.relFrom = c.end + rel.wait; p.relLen = rel.len
+        NSLog("YMUC automix: tempo back %@", rel.note)
         return p
+    }
+
+    /// When the next track's tempo goes back to its own after the mix: over 6.5 s, and only while its voice rests,
+    /// so that the voice is not heard while the tempo moves. `from`: the next track's moment at the mix end; the wait
+    /// and the length in this track's seconds (the next one runs `rate` of its own seconds per one of them).
+    /// - Voice not known, or the tempo not changed (within 0.2 %): at the mix end, over 6.5 s.
+    /// - Silent at the mix end: at once, over the voice's gap less half a second, 6.5 s at most and 2 s at least.
+    /// - Singing at the mix end: from the first rest of a second or more within 8 s, over that rest (2…6.5 s); no
+    ///   such rest: at the mix end, over 6.5 s (logged). Same as Android's.
+    private static func release(_ i: Features, from: Double, rate: Double, voiceKnown: Bool) -> (wait: Double, len: Double, note: String) {
+        let full = 6.5, least = 2.0, look = 8.0
+        guard abs(rate - 1) > 0.002 else { return (0, 0, "not needed") }
+        guard voiceKnown, i.heardTo > from + 1 else { return (0, full, String(format: "at the mix end over %.1f s (voice unknown)", full)) }
+        // The voice second by second from the mix end on (on the next track's clock): where it rests and where it sings.
+        func voiced(_ k: Int) -> Bool { i.voiced(from + Double(k)) }
+        let span = Int(min(look + full + 1, i.heardTo - from))
+        func gap(_ k0: Int) -> Int { var k = k0; while k < span && !voiced(k) { k += 1 }; return k - k0 }
+        if !voiced(0) {
+            let g = Double(gap(0)) / rate, len = min(full, max(least, g - 0.5))
+            return (0, len, String(format: "at the mix end over %.1f s (voice rests %@)", len, gap(0) >= span ? "on" : String(format: "%.0f s", g)))
+        }
+        var k = 1
+        while Double(k) <= look && k < span {
+            if !voiced(k) && gap(k) >= 1 {
+                let g = Double(gap(k)) / rate, len = min(full, max(least, g - 0.5))
+                return (Double(k) / rate, len, String(format: "%.0f s after the mix end, in the voice's rest, over %.1f s", Double(k) / rate, len))
+            }
+            k += 1
+        }
+        return (0, full, String(format: "at the mix end over %.1f s (the voice does not rest within %.0f s)", full, look))
+    }
+
+    /// Beat pins over the mix (`start`…`end` on this track, both heard): in a window of two bars around each bar line,
+    /// the next track's onsets are laid on this one's at every lag within half a beat, in half-hop steps (the onsets
+    /// read between their frames). A bar counts if its best lag within ±60 ms of the plan stands 3σ or more above all
+    /// those lags (as the beat check over the whole lead) and is not at the edge of the ±60 ms, and if it is within
+    /// 12 ms of the median of it and its neighbours (a lone jump is a wrong match, not a tempo). The lags left are averaged with their neighbours, three at a time. Fewer than 3 bars:
+    /// no pins. The pins start at 0 at the mix start (the offset is already put right) and change by at most 1 % of
+    /// the speed. Same as Android's.
+    private static func pins(_ o: Features, _ i: Features, start: Double, end: Double, nextStart: Double, rate: Double, beat: Double)
+        -> (pins: [MixScript.Pin], note: String) {
+        let bar = 4 * beat, hop = o.hop, maxLag = 0.06, step = hop / 2
+        func read(_ f: Features, _ t: Double) -> Double {
+            let x = (t - f.heardFrom) / f.hop, k = Int(x.rounded(.down))
+            guard k >= 0, k + 1 < f.onset.count else { return 0 }
+            let u = x - Double(k)
+            return Double(f.onset[k]) * (1 - u) + Double(f.onset[k + 1]) * u
+        }
+        let a = max(start, o.heardFrom), b = min(end, o.heardTo)
+        let n = Int(2 * bar / hop), lags = Int(maxLag / step), wide = max(lags + 1, Int(beat / 2 / step))
+        var raw: [(at: Double, lag: Double)] = [], tried = 0
+        var c = a + bar
+        while c + bar <= b + 1e-6 {
+            tried += 1
+            let from = c - bar
+            // The next track must be heard over the whole window too.
+            guard nextStart + (from - start) * rate - Double(wide) * step >= i.heardFrom, nextStart + (c + bar - start) * rate + Double(wide) * step <= i.heardTo else { c += bar; continue }
+            let x = (0..<n).map { read(o, from + Double($0) * hop) }
+            let mx = x.reduce(0, +) / Double(n)
+            var best = -2.0, bestK = 0, all: [Double] = []
+            for k in -wide...wide {
+                let lag = Double(k) * step
+                let y = (0..<n).map { read(i, nextStart + (from + Double($0) * hop + lag - start) * rate) }
+                let my = y.reduce(0, +) / Double(n)
+                var dot = 0.0, xx = 0.0, yy = 0.0
+                for j in 0..<n { let u = x[j] - mx, v = y[j] - my; dot += u * v; xx += u * u; yy += v * v }
+                let r = xx > 0 && yy > 0 ? dot / (xx * yy).squareRoot() : 0
+                all.append(r)
+                if abs(k) <= lags && r > best { best = r; bestK = k }
+            }
+            let mean = all.reduce(0, +) / Double(all.count)
+            let sd = (all.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(all.count)).squareRoot()
+            if sd > 0 && (best - mean) / sd >= 3 && abs(bestK) < lags { raw.append((c, Double(bestK) * step)) }
+            c += bar
+        }
+        var kept: [(at: Double, lag: Double)] = []
+        for (j, p) in raw.enumerated() {
+            let near = raw[max(0, j - 1)...min(raw.count - 1, j + 1)].map(\.lag).sorted()
+            if abs(p.lag - near[near.count / 2]) <= 0.012 { kept.append(p) }
+        }
+        guard kept.count >= 3 else { return ([], "beat pins: none (\(kept.count) of \(tried) bars clear)") }
+        let smooth = kept.indices.map { j -> (at: Double, lag: Double) in
+            let w = kept[max(0, j - 1)...min(kept.count - 1, j + 1)]
+            return (kept[j].at, w.map(\.lag).reduce(0, +) / Double(w.count))
+        }
+        var pins = [MixScript.Pin(at: start, shift: 0)]
+        for p in smooth where p.at > pins[pins.count - 1].at {
+            let last = pins[pins.count - 1], most = 0.01 * (p.at - last.at)
+            pins.append(.init(at: p.at, shift: last.shift + min(most, max(-most, p.lag * rate - last.shift))))
+        }
+        let shifts = pins.map(\.shift)
+        return (pins, String(format: "beat pins: %d of %d bars, shift %+.0f…%+.0f ms", kept.count, tried,
+                             shifts.min()! * 1000, shifts.max()! * 1000))
     }
 
     /// Levels to make the next track as loud as this one: Yandex's loudness (r128), else the measured one, which only
@@ -1234,7 +1337,8 @@ final class Player {
         // The playing track's deck went quiet at the join: it rests now.
         if !outMuted, t >= r.fade + 0.15 { outMuted = true; avp.pause() }
         let pos = r.outAt(t)
-        if seeking == 0 { position = pos }
+        // Past the playing track's end (the next one's tempo going back to its own) the clock stops at the end.
+        if seeking == 0 { position = duration > 0 ? min(pos, duration) : pos }
         let lead = 0.25
         let joinAt = r.duration - r.fade - lead
         if md.rate != 0, !spareRunning, t >= joinAt - 1, let tb = md.currentItem?.timebase {
@@ -1250,7 +1354,7 @@ final class Player {
         publish(Mix(kind: pl.kind, next: queue.indices.contains(sp.index) ? queue[sp.index] : (current ?? queue[0]), phase: .mixing,
                     start: pl.start, end: pl.end, nextStart: pl.nextStart, nextEnd: pl.nextEnd,
                     progress: max(k, t / r.duration), nextPosition: ip >= 0 ? ip : pl.nextStart, nextDuration: nd.isFinite && nd > 0 ? nd : 0,
-                    swap: pl.swap, swapped: pos >= pl.swap, label: pl.label, ramping: pl.outSpeed != 1 && pos < pl.end))
+                    swap: pl.swap, swapped: pos >= pl.swap, label: pl.label, ramping: pl.rate != 1 && pos < pl.end))
         if t >= r.duration - 0.03, spareRunning { handOver() }
     }
 

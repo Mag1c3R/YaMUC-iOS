@@ -11,8 +11,8 @@ struct MixScript: Sendable {
     let start: Double, swap: Double, end: Double, inAt: Double
     /// Where the next track starts, and the playing track's beat.
     let nextStart: Double, beat: Double
-    /// The next track's speed against this one's, and this one's speed once it has reached the next one's tempo.
-    let rate: Float, outSpeed: Float
+    /// The next track's speed against this one's: it plays at this one's tempo through the mix.
+    let rate: Float
     let style: Style
     /// The mids change over between these, on the playing track (a beat apart: a clean swap, for clashing keys).
     var midFrom: Double = 0, midTo: Double = 0
@@ -31,18 +31,35 @@ struct MixScript: Sendable {
     /// While both sing, this track's voice is turned down (its mids, −8 dB): between these, on the playing track.
     var duckFrom: Double = 0, duckTo: Double = 0
 
+    /// Beat pins: bar by bar over the mix, how far the next track's hits really are off this one's, as a shift of the
+    /// next track (its seconds) at a moment of this one. The tempo ratio and the one offset hold the beats together on
+    /// the whole; the pins take up what is left, a tempo that wanders a little within a track. Between pins the shift
+    /// changes evenly, never faster than 1 % of the speed; after the last one it holds. Empty: no pins.
+    struct Pin: Sendable { let at: Double, shift: Double }
+    var pins: [Pin] = []
+    /// The next track's tempo goes back to its own between these, on this track's clock (seconds past `end` run on
+    /// at its speed, 1): `relFrom` at or after the mix end, `relLen` 0 when the tempo was not changed.
+    var relFrom: Double = 0, relLen: Double = 0
+    /// Where the next track plays at its own tempo again.
+    var releaseEnd: Double { relLen > 0 ? max(end, relFrom + relLen) : end }
+
     var length: Double { max(0.001, end - start) }
 
-    /// The tempo glides from this track's to the next one's, both decks locked together: (this track's speed, the
-    /// next one's) at `pos`. The two meet halfway at the swap: this track goes half the way over the lead, the next
-    /// one the rest after the swap, so neither is stretched much while it is the one heard. Before and after the mix
-    /// nothing changes.
+    /// What the pins add to the next track's speed at `pos` (its seconds per second of this one's): 0 outside them.
+    func pinSlope(_ pos: Double) -> Double {
+        guard pins.count >= 2, pos >= pins[0].at, pos < pins[pins.count - 1].at else { return 0 }
+        var k = 0
+        while k + 2 < pins.count && pins[k + 1].at <= pos { k += 1 }
+        return (pins[k + 1].shift - pins[k].shift) / max(0.001, pins[k + 1].at - pins[k].at)
+    }
+
+    /// The tempo: (this track's speed, the next one's) at `pos`. This track keeps its own tempo all through. The next
+    /// one plays at this one's tempo through the mix (`rate`), then, between `relFrom` and `relFrom + relLen`, eases
+    /// back to its own: the speed follows an S-curve, so it neither starts nor ends with a jump.
     func speeds(_ pos: Double) -> (out: Float, inn: Float) {
-        func ease(_ x: Double) -> Float { let t = Float(min(1, max(0, x))); return t * t * (3 - 2 * t) }
-        let mid = outSpeed.squareRoot()
-        let o = pos < swap ? 1 + (mid - 1) * ease((pos - start) / max(0.001, swap - start))
-                           : mid + (outSpeed - mid) * ease((pos - swap) / max(0.001, end - swap))
-        return (o, o * rate)
+        guard relLen > 0, pos > relFrom else { return (1, rate) }
+        let x = Float(min(1, (pos - relFrom) / relLen))
+        return (1, rate + (1 - rate) * x * x * (3 - 2 * x))
     }
 
     /// This track's voice while both sing: 1, or down to 0.4 (−8 dB) with half-second ramps.
@@ -109,10 +126,12 @@ struct MixScript: Sendable {
                 case .echo:
                     o.knobs.highPassHz = Float(40 * pow(30, f)); o.knobs.echoSend = 0.5 * last; o.knobs.dry = 1 - 0.2 * last
                 case .repeater:
-                    // A roll over the last bar: the last beat loops, then a half, a quarter and an eighth of it.
+                    // A roll over the last bar: the last beat loops for two beats, then its second half (eighths) for
+                    // the last two. It never goes faster: shorter slices stutter. A half under 0.18 s (over 166 BPM)
+                    // stays a whole beat.
                     o.knobs.highPassHz = Float(40 * pow(15, f))
                     let q = Int(floor((pos - (swap - bar)) / beat + 1e-6))
-                    if q >= 0 { o.knobs.repeatSec = Float(beat / pow(2, Double(min(3, q)))) }
+                    if q >= 0 { o.knobs.repeatSec = Float(q >= 2 && beat / 2 >= 0.18 ? beat / 2 : beat) }
                     if q >= 3 { o.knobs.echoSend = 0.35 }
                 case .tapeStop:
                     // The tape slows to a stop over the last two beats; the filter only thins it a little before.
@@ -127,6 +146,9 @@ struct MixScript: Sendable {
             } else {
                 o.knobs.highPassHz = 1200; o.knobs.echoSend = 0; o.knobs.dry = 0
             }
+            // Before the cut's start the track plays untouched: the sweep would start at 40 Hz there already, and the
+            // rendered piece would no longer match the track where the player joins it.
+            if pos < start { o.knobs = BassKnob.Knobs() }
             i.volume = pos >= swap ? 1 : 0
             o.volume = pos < swap ? 1 : Float(cos(min(1, max(0, (pos - swap) / max(0.001, end - swap))) * .pi / 2))
         }
@@ -178,11 +200,11 @@ enum MixRenderer {
     nonisolated static func render(out outURL: URL, inn inURL: URL, script s: MixScript, entry: Double, to dest: URL) async -> Result? {
         let sr = rate, pad = 0.5, chunk = 512, fade = 0.12
         guard let fmt = AVAudioFormat(standardFormatWithSampleRate: sr, channels: 2) else { return nil }
-        // The longest the mix can take, in its own seconds: the playing track at its slowest, then the next one alone.
-        let slowest = Double(min(1, s.outSpeed))
-        let wall = (s.end + 0.8 - entry + pad) / slowest + 2
+        // How long the mix takes, in its own seconds: the playing track at its own speed to the mix end, then the next
+        // one alone until its tempo is its own again. Past its decoded end the playing track's deck gives silence.
+        let wall = s.releaseEnd + 0.8 - entry + pad + 2
         guard let outSrc = await decode(outURL, from: entry - pad, to: s.end + 1.5),
-              let inSrc = await decode(inURL, from: s.nextStart, to: s.nextStart + wall * Double(max(1, s.rate * max(1, s.outSpeed))) + 2),
+              let inSrc = await decode(inURL, from: s.nextStart, to: s.nextStart + wall * Double(max(1, s.rate)) + 2),
               outSrc.l.count > Int(sr), inSrc.l.count > Int(sr) else { return nil }
         guard let deckO = Deck(outSrc, fmt), let deckI = Deck(inSrc, fmt) else { return nil }
         let latency = max(0, deckO.tp.auAudioUnit.latency)
@@ -202,7 +224,9 @@ enum MixRenderer {
         while n < maxChunks {
             // What is heard now lags what goes in by the time-stretch's latency.
             let heardO = srcO - latency * Double(lastO)
-            let (o, i) = s.speeds(heardO)
+            let (o, iBase) = s.speeds(heardO)
+            // The next track's speed with the pins: its position runs `rate` plus the pins' slope per second of this one's.
+            let i = iBase + o * Float(s.pinSlope(heardO))
             lastO = o
             guard deckO.render(chunk, rate: o) else { return nil }
             srcO += Double(o) * Double(chunk) / sr
@@ -230,8 +254,8 @@ enum MixRenderer {
             }
             outPos.append(heardO); inPos.append(heardI)
             n += 1
-            // Done once the next track has played alone a little while (for the join to be found on it).
-            if heardO >= s.end + 0.8 { break }
+            // Done once the next track has played alone at its own tempo a little while (for the join to be found on it).
+            if heardO >= s.releaseEnd + 0.8 { break }
         }
         guard n < maxChunks else { return nil }
         let hop = Double(chunk) / sr
