@@ -128,6 +128,14 @@ final class EQProcessor {
     private var echo: [[Float]] = []
     private var echoAt = 0
     private var echoEnergy: Float = 0
+    /// The DJ effects' memory: the last 2 seconds of the track as it leaves the filter, the slice a beat repeat loops
+    /// (where it starts in that memory, its length and how far it has played), where a tape stop reads (it falls
+    /// behind as the tape slows) and how far the gate has walked and how open it is, per channel.
+    private var cap: [[Float]] = []
+    private var capAt = 0
+    private var repFrom = 0, repLen = 0, repPhase = 0, repMix: Float = 0
+    private var tapePos = 0.0, tapeOn = false
+    private var gateLen = 0, gateN = 0, gateGain: [Float] = []
     /// A sample or a filter went off the numbers (NaN or infinite): the filters start again from silence. Without this
     /// one bad value stays in a filter's memory for good and the track plays on as a flat, silent line.
     private var broken = false
@@ -147,6 +155,9 @@ final class EQProcessor {
         hpCoef = Self.highPass(hz: Double(cur.highPassHz), rate: sampleRate)
         echo = Array(repeating: [Float](repeating: 0, count: Int(sampleRate * 1.6)), count: channels)
         echoAt = 0
+        cap = Array(repeating: [Float](repeating: 0, count: Int(sampleRate * 2)), count: channels)
+        capAt = 0; repLen = 0; repMix = 0; tapeOn = false; gateLen = 0
+        gateGain = Array(repeating: 1, count: channels)
         version = -1
     }
 
@@ -236,6 +247,30 @@ final class EQProcessor {
         }
         let size = echo.first?.count ?? 1
         let delay = max(1, min(size - 1, Int(Double(cur.echoSec) * sampleRate)))
+        // The effects. A beat repeat loops the slice that has just played (the script switches it on a beat, so the
+        // slice is the last beat, half beat…); a new length takes a new slice. A tape stop reads the memory slower
+        // and slower, so the pitch falls with it. A gate cuts in steps counted from the moment it starts.
+        let csize = cap.first?.count ?? 1
+        let wantRep = target.repeatSec > 0 ? max(64, min(csize / 2, Int(Double(target.repeatSec) * sampleRate))) : 0
+        if wantRep > 0 && wantRep != repLen { repFrom = (capAt - wantRep + csize) % csize; repLen = wantRep; repPhase = 0 }
+        let rm0 = repMix
+        repMix = glide(repMix, wantRep > 0 ? 1 : 0, 0.005)
+        let rm1 = repMix
+        if rm1 == 0 && wantRep == 0 { repLen = 0 }
+        let repOn = repLen > 0 && (rm0 > 0 || rm1 > 0)
+        let ts0 = cur.tapeStop, ts1 = target.tapeStop
+        cur.tapeStop = ts1
+        if ts1 > 0 && !tapeOn { tapeOn = true; tapePos = Double(capAt) }
+        if ts1 <= 0 && ts0 <= 0 { tapeOn = false }
+        let tapeRun = tapeOn
+        let wantGate = target.gateSec > 0 ? max(32, Int(Double(target.gateSec) * sampleRate)) : 0
+        if wantGate != gateLen { gateLen = wantGate; gateN = 0 }
+        let gd0 = cur.gateDepth, gd1 = glide(cur.gateDepth, gateLen > 0 ? target.gateDepth : 0, 0.05)
+        cur.gateDepth = gd1; cur.gateSec = target.gateSec; cur.repeatSec = target.repeatSec
+        let gateOn = gateLen > 0 || gd0 > 0 || gd1 > 0
+        let gateK = Float(1 - exp(-1 / (0.002 * sampleRate)))
+        let capStart = capAt, repStart = repPhase, tapeStart = tapePos
+        var capEnd = capAt, tapeEnd = tapePos
         var energy: Float = 0
         let abl = UnsafeMutableAudioBufferListPointer(list)
         let startAt = echoAt // every channel walks the echo from the same place
@@ -249,6 +284,7 @@ final class EQProcessor {
                 guard channel < xStates.count else { continue }
                 var xs = xStates[channel], hs = hpStates[channel]
                 var at = startAt
+                var ca = capStart, tp = tapeStart, gg = channel < gateGain.count ? gateGain[channel] : 1
                 var i = c
                 for n in 0..<frames {
                     let g = Float(n + 1) / Float(frames)
@@ -262,6 +298,34 @@ final class EQProcessor {
                         y = gl * lo + gm * (x - lo - hi) + gh * hi
                     }
                     if cur.highPassHz > 0 { y = Self.run(h, &hs, y) }
+                    if channel < cap.count {
+                        // The memory keeps what the track plays; while a slice loops it holds still, so the slice stays.
+                        if !repOn { cap[channel][ca] = Float(y) }
+                        if tapeRun {
+                            let p = tp.truncatingRemainder(dividingBy: Double(csize)), i0 = Int(p), f = Float(p - Double(i0))
+                            let a = cap[channel][i0], b = cap[channel][(i0 + 1) % csize]
+                            let k = Double(ts0 + (ts1 - ts0) * g)
+                            // The tape slows the way a deck's platter does: slow at first, then quickly to a stop.
+                            let speed = max(0, 1 - k * k)
+                            y = Double((a + (b - a) * f) * Float(max(0, 1 - k)).squareRoot())
+                            tp += speed
+                        }
+                        if repOn {
+                            let j = (repStart + n) % repLen
+                            // A few milliseconds at each end of the slice are faded, so the loop does not click.
+                            let edge = Float(min(j, repLen - 1 - j)) / 96
+                            let r = cap[channel][(repFrom + j) % csize] * min(1, edge)
+                            let m = rm0 + (rm1 - rm0) * g
+                            y = y * Double(1 - m) + Double(r * m)
+                        }
+                        if !repOn { ca += 1; if ca >= csize { ca = 0 } }
+                    }
+                    if gateOn {
+                        let open: Float = gateLen > 0 ? ((gateN + n) % gateLen < gateLen / 2 ? 1 : 0) : 1
+                        let depth = gd0 + (gd1 - gd0) * g
+                        gg += ((1 - depth * (1 - open)) - gg) * gateK
+                        y *= Double(gg)
+                    }
                     var o = Float(y) * (d0 + (d1 - d0) * g) * (t0 + (trim - t0) * g)
                     if echoOn, channel < echo.count {
                         let r = at - delay
@@ -281,9 +345,14 @@ final class EQProcessor {
                 if !(xs[1].y1.isFinite && xs[3].y1.isFinite && hs.y1.isFinite) { broken = true }
                 xStates[channel] = xs; hpStates[channel] = hs
                 if echoOn { echoAt = at }
+                capEnd = ca; tapeEnd = tp
+                if channel < gateGain.count { gateGain[channel] = gg }
             }
         }
         if echoOn { echoEnergy = energy / Float(max(1, frames * channels)) }
+        capAt = capEnd; tapePos = tapeEnd
+        if repLen > 0 { repPhase = (repPhase + frames) % repLen }
+        if gateLen > 0 { gateN = (gateN + frames) % gateLen }
     }
 
     @inline(__always) private static func run(_ k: Coef, _ s: inout State, _ x: Double) -> Double {
@@ -305,6 +374,9 @@ final class EQProcessor {
         for c in hpStates.indices { hpStates[c] = State() }
         for c in echo.indices { for j in echo[c].indices { echo[c][j] = 0 } }
         echoEnergy = 0
+        for c in cap.indices { for j in cap[c].indices { cap[c][j] = 0 } }
+        repLen = 0; repMix = 0; tapeOn = false
+        for c in gateGain.indices { gateGain[c] = 1 }
     }
 
     private static func zero(_ list: UnsafeMutablePointer<AudioBufferList>) {

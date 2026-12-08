@@ -21,6 +21,7 @@ struct RouteView: View {
         case .equalizer: EqualizerScreen()
         case .whatsNew: WhatsNewScreen()
         case .quality(let download): QualityScreen(download: download)
+        case .transition: TransitionScreen()
         }
     }
 }
@@ -68,6 +69,8 @@ struct HomeScreen: View {
                     }
                     .frame(minHeight: 120)
                 }
+                // Tracks in the style of the artists the listener likes.
+                if app.account != nil || !app.localLikes.isEmpty { InStyleSection() }
                 ShelfTitle(text: "Чарт") { navigate(.chart) }
                 Loader("chart", cache: "home", load: { try await app.chart() }) { chart in
                     TrackShelf(tracks: Array(chart.prefix(20)), numbered: true) { app.player.play(chart, $0) }
@@ -186,6 +189,77 @@ private struct ShelfRow: View {
         .buttonStyle(PressStyle())
         .disabled(!track.playable)
         .contextMenu { TrackMenu(track: track) }
+    }
+}
+
+/// «В стиле»: a chip for each of the artists the listener likes most (the title rides in front of them) and,
+/// under the one picked, popular tracks of the artists alike.
+private struct InStyleSection: View {
+    @Environment(AppModel.self) private var app
+    @State private var picked: String?
+    var body: some View {
+        Loader("style:\(app.account?.uid ?? ""):\(app.likes.count)", cache: "home", load: { try await app.styleArtists() }) { artists in
+            if let first = artists.first {
+                let sel = picked.flatMap { p in artists.first { $0.id == p } } ?? first
+                VStack(alignment: .leading, spacing: 12) {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            Text("В стиле").font(.title3.bold()).foregroundStyle(.white).padding(.trailing, 4)
+                            ForEach(artists) { a in
+                                StyleChip(artist: a, on: a.id == sel.id) { withAnimation(.snappy(duration: 0.25)) { picked = a.id } }
+                            }
+                        }
+                    }
+                    .contentMargins(.horizontal, 16, for: .scrollContent)
+                    Loader("instyle:\(sel.id)", cache: "home", load: { try await app.tracksInStyle(of: sel.id) }) { tracks in
+                        if tracks.isEmpty { ShelfNote(text: "Похожих исполнителей не нашлось") }
+                        else { TrackTiles(tracks: tracks) }
+                    }
+                    .frame(minHeight: 196, alignment: .top)
+                    .id(sel.id)
+                    .transition(.opacity)
+                }
+                .padding(.top, 24)
+            }
+        }
+    }
+}
+
+private struct StyleChip: View {
+    let artist: Artist
+    let on: Bool
+    let onTap: () -> Void
+    var body: some View {
+        Button(action: onTap) {
+            HStack(spacing: 7) {
+                CoverView(uri: artist.coverUri, size: 26, radius: 13, round: true, fallback: "person.fill")
+                Text(artist.name).font(.subheadline.weight(on ? .semibold : .regular)).lineLimit(1)
+                    .foregroundStyle(on ? .white : Theme.muted)
+            }
+            .padding(.leading, 4).padding(.trailing, 12).padding(.vertical, 4)
+            .background(Capsule().fill(Color.white.opacity(on ? 0.16 : 0.06)))
+        }
+        .buttonStyle(PressStyle())
+        .accessibilityAddTraits(on ? .isSelected : [])
+    }
+}
+
+/// Tracks as covers in a row: a tap plays the row from there.
+private struct TrackTiles: View {
+    @Environment(AppModel.self) private var app
+    let tracks: [Track]
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            LazyHStack(alignment: .top, spacing: 12) {
+                ForEach(Array(tracks.enumerated()), id: \.element.id) { i, t in
+                    Tile(title: t.fullTitle, subtitle: t.artistLine, cover: t.coverUri, size: 140) { app.player.play(tracks, i) }
+                        .contextMenu { TrackMenu(track: t) }
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollTargetBehavior(.viewAligned)
+        .contentMargins(.horizontal, 16, for: .scrollContent)
     }
 }
 

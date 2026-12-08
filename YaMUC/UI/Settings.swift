@@ -42,12 +42,8 @@ struct SettingsScreen: View {
                 NavigationLink(value: Route.quality(download: false)) { LabeledContent("При прослушивании", value: model.quality.title) }
                 NavigationLink(value: Route.quality(download: true)) { LabeledContent("При скачивании", value: model.downloadQuality.title) }
                 NavigationLink(value: Route.equalizer) { Text2(title: "Эквалайзер", subtitle: app.equalizer.title) }
-                Picker(selection: Binding(get: { app.player.transition }, set: { app.player.transition = $0 })) {
-                    ForEach(Transition.allCases) { t in Text2(title: t.title, subtitle: t.subtitle).tag(t) }
-                } label: {
-                    Text2(title: "Переход между треками", subtitle: app.player.transition.title)
-                }
-                .pickerStyle(.navigationLink)
+                // Only the name here; what each kind does is told where it is chosen.
+                NavigationLink(value: Route.transition) { LabeledContent("Переход между треками", value: app.player.transition.title) }
             } header: { Text("Звук") } footer: {
                 Text("Полные треки Яндекса — с Плюсом. Восстановленные треки играют в качестве из базы.")
             }
@@ -188,6 +184,30 @@ struct QualityScreen: View {
         .scrollContentBackground(.hidden)
         .background(Theme.background)
         .navigationTitle(download ? "При скачивании" : "При прослушивании")
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// The kinds of transition between tracks, each with what it does.
+struct TransitionScreen: View {
+    @Environment(AppModel.self) private var app
+    var body: some View {
+        List {
+            ForEach(Transition.allCases) { t in
+                Button { app.player.transition = t } label: {
+                    HStack {
+                        Text2(title: t.title, subtitle: t.subtitle)
+                        Spacer()
+                        if app.player.transition == t { Image(systemName: "checkmark").font(.body.weight(.semibold)).foregroundStyle(Theme.accent) }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .scrollContentBackground(.hidden)
+        .background(Theme.background)
+        .navigationTitle("Переход между треками")
         .navigationBarTitleDisplayMode(.inline)
     }
 }

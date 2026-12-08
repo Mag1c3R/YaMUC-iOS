@@ -110,6 +110,20 @@ final class Api {
         try await get("artists/\(id)/direct-albums?page=0&page-size=\(size)&sort-by=year").obj("result")?.objects("albums").compactMap(Api.parseAlbum) ?? []
     }
 
+    /// Artists Yandex counts as alike, the closest first.
+    func similarArtists(_ id: String) async throws -> [Artist] {
+        try await get("artists/\(id)/similar").obj("result")?.objects("similarArtists").compactMap(Api.parseArtist) ?? []
+    }
+
+    /// Artists by id (with their pictures), in the order asked.
+    func artists(_ ids: [String]) async throws -> [Artist] {
+        guard !ids.isEmpty else { return [] }
+        let list = ((try await get("artists?artist-ids=\(ids.joined(separator: ","))"))["result"] as? [Any] ?? [])
+            .compactMap { ($0 as? JSON).flatMap(Api.parseArtist) }
+        let byId = Dictionary(list.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+        return ids.compactMap { byId[$0] }
+    }
+
     func tracks(_ ids: [String]) async throws -> [Track] {
         guard !ids.isEmpty else { return [] }
         var out: [Track] = []
@@ -268,7 +282,8 @@ final class Api {
                      artists: parseArtists(o.objects("artists")), coverUri: cover, durationMs: o.int64("durationMs"),
                      available: o.bool("available", true), explicit: o.string("contentWarning") == "explicit",
                      lufs: o.obj("r128")?.double("i"), peakDb: o.obj("r128")?.double("tp"),
-                     fadeOut: o.obj("fade")?.double("outStart").flatMap { $0 > 0 ? $0 : nil })
+                     fadeOut: o.obj("fade")?.double("outStart").flatMap { $0 > 0 ? $0 : nil },
+                     genre: album.map { $0.string("genre") }.flatMap { $0.isEmpty ? nil : $0 })
     }
 
     static func parseAlbum(_ o: JSON) -> Album? {

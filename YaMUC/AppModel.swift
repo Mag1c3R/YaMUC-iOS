@@ -167,6 +167,49 @@ final class AppModel {
         return tracks
     }
 
+    @ObservationIgnored private var styleCache: (key: String, artists: [Artist])?
+    @ObservationIgnored private var inStyle: [String: [Track]] = [:]
+
+    /// The artists met most often among the latest likes, for «В стиле»: one chip each.
+    func styleArtists() async throws -> [Artist] {
+        let liked = try await likedTracks()
+        let key = liked.prefix(400).map(\.id).joined(separator: ",").hashValue.description
+        if let c = styleCache, c.key == key { return c.artists }
+        var count: [String: Int] = [:]
+        for t in liked.prefix(400) { for a in t.artists where isID(a.id) { count[a.id, default: 0] += 1 } }
+        let top = count.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }.prefix(10).map(\.key)
+        let artists = try await api.artists(top)
+        styleCache = (key, artists)
+        return artists
+    }
+
+    /// «В стиле <artist>»: the popular tracks of the artists alike, one round over them and then a second, so the
+    /// shelf goes from artist to artist; what the listener already likes is left out.
+    func tracksInStyle(of artistId: String) async throws -> [Track] {
+        if let v = inStyle[artistId] { return v }
+        let alike = try await api.similarArtists(artistId).prefix(12).map(\.id)
+        let api = api, liked = likes
+        var byArtist: [String: [Track]] = [:]
+        await withTaskGroup(of: (String, [Track]).self) { group in
+            for id in alike {
+                group.addTask {
+                    // Their own tracks first (not the ones they only sing on), as Yandex ranks them.
+                    let list = (try? await api.artistTracks(id, size: 10)) ?? []
+                    let own = list.filter { $0.artists.first?.id == id && $0.playable && !liked.contains($0.id) }
+                    return (id, Array(own.prefix(2)))
+                }
+            }
+            for await (id, list) in group { byArtist[id] = list }
+        }
+        var out: [Track] = [], seen = Set<String>()
+        for round in 0..<2 {
+            for id in alike { if let t = byArtist[id], t.count > round, seen.insert(t[round].id).inserted { out.append(t[round]) } }
+        }
+        let v = restore.fixAll(out)
+        inStyle[artistId] = v
+        return v
+    }
+
     /// What came out in the last half year from the artists the listener likes most, newest first.
     func newReleases() async throws -> [Album] {
         let liked = try await likedTracks()

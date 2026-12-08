@@ -42,6 +42,8 @@ struct Track: Identifiable, Hashable, Codable {
     var peakDb: Double? = nil
     /// Where Yandex says the track starts to fade out, seconds.
     var fadeOut: Double? = nil
+    /// The album's genre as Yandex names it («rusrap», «electronics», «pop», «rock»…), for the automix's style.
+    var genre: String? = nil
 
     var fullTitle: String { (version ?? "").isEmpty ? title : "\(title) (\(version!))" }
     var artistLine: String { let s = artists.map(\.name).joined(separator: ", "); return s.isEmpty ? "Неизвестный исполнитель" : s }

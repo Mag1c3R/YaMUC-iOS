@@ -5,6 +5,8 @@ import Accelerate
 /// The automix's moves, moment by moment, as plain numbers: the live mix and the rendered one follow the same script.
 struct MixScript: Sendable {
     enum Style: Sendable { case fade, blend, dj }
+    /// The DJ cut's effect on the playing track's last bars: an echo, a beat repeat (a roll), a tape stop or a gate.
+    enum Fx: String, Sendable { case echo, repeater, tapeStop, gate }
     /// On the playing track: the mix starts, the next track takes over, the mix ends; when the next track comes in.
     let start: Double, swap: Double, end: Double, inAt: Double
     /// Where the next track starts, and the playing track's beat.
@@ -16,15 +18,38 @@ struct MixScript: Sendable {
     var midFrom: Double = 0, midTo: Double = 0
     /// The next track's level and this one's during the mix, dB, so that both sound as loud.
     var trimIn: Float = 0, trimOut: Float = 0
+    var fx: Fx = .echo
+    /// How this track's level falls in a crossfade: 1 equal power; under 1 held up (it fades on its own).
+    var fadeShape: Float = 1
+    /// How the mix is styled for the music. A blend: dance music with the filter build before the swap, rap with a
+    /// short build and an echo thrown on the swap, pop with a light echo. A crossfade: plain, or filtered (this track
+    /// thins out from the bottom while the next one's bass waits for the middle).
+    enum Flavor: Sendable { case plain, filtered, dance, hiphop, pop }
+    var flavor: Flavor = .plain
+    /// The echo's delay: a beat or a part of it, kept within 0.25…0.6 s.
+    var echoSec: Double = 0.5
+    /// While both sing, this track's voice is turned down (its mids, −8 dB): between these, on the playing track.
+    var duckFrom: Double = 0, duckTo: Double = 0
 
     var length: Double { max(0.001, end - start) }
 
-    /// The tempo glides from this track's to the next one's between the mix start and the swap, both decks locked
-    /// together: (this track's speed, the next one's) at `pos`. Before and after, nothing changes.
+    /// The tempo glides from this track's to the next one's, both decks locked together: (this track's speed, the
+    /// next one's) at `pos`. The two meet halfway at the swap: this track goes half the way over the lead, the next
+    /// one the rest after the swap, so neither is stretched much while it is the one heard. Before and after the mix
+    /// nothing changes.
     func speeds(_ pos: Double) -> (out: Float, inn: Float) {
-        let t = Float(min(1, max(0, (pos - start) / max(0.001, swap - start))))
-        let o = 1 + (outSpeed - 1) * t * t * (3 - 2 * t)
+        func ease(_ x: Double) -> Float { let t = Float(min(1, max(0, x))); return t * t * (3 - 2 * t) }
+        let mid = outSpeed.squareRoot()
+        let o = pos < swap ? 1 + (mid - 1) * ease((pos - start) / max(0.001, swap - start))
+                           : mid + (outSpeed - mid) * ease((pos - swap) / max(0.001, end - swap))
         return (o, o * rate)
+    }
+
+    /// This track's voice while both sing: 1, or down to 0.4 (−8 dB) with half-second ramps.
+    func duck(_ pos: Double) -> Float {
+        guard duckTo > duckFrom else { return 1 }
+        let x = min(1, max(0, min((pos - duckFrom) / 0.5, (duckTo - pos) / 0.5)))
+        return 1 - 0.6 * Float(x)
     }
 
     struct Deck { var volume: Float = 1; var knobs = BassKnob.Knobs() }
@@ -40,8 +65,13 @@ struct MixScript: Sendable {
         let k = min(1, max(0, (pos - start) / length))
         switch style {
         case .fade:
-            o.volume = Float(cos(k * .pi / 2))
+            o.volume = powf(Float(cos(k * .pi / 2)), fadeShape)
             i.volume = Float(sin(k * .pi / 2))
+            if flavor == .filtered {
+                // This track thins out from the bottom (30 → 240 Hz); the next one's bass comes in over the middle.
+                o.knobs.highPassHz = Float(30 * pow(8, k))
+                i.knobs.low = Self.up((k - 0.35) / 0.4)
+            }
         case .blend:
             // An isolator blend over the whole overlap: the next track's highs come in first (and this one's go), then
             // the mids, and on the swap the basses change places; then what is left of this track fades.
@@ -57,22 +87,58 @@ struct MixScript: Sendable {
             o.knobs.trimDB = trimOut * Float(min(1, max(0, (pos - start) / (16 * beat))))
             // The build: over the 2 bars before the swap a filter takes this track's bass and body away, then thins it
             // further while it fades.
-            let build = (pos - (swap - 8 * beat)) / (8 * beat)
+            // Rap builds over a bar only.
+            let lead = flavor == .hiphop ? 4 * beat : 8 * beat
+            let build = (pos - (swap - lead)) / lead
             let after = min(1, max(0, (pos - swap) / max(0.001, end - swap)))
             o.knobs.highPassHz = build <= 0 ? 0 : !swapped ? Float(40 * pow(10, build)) : Float(400 * pow(3, after))
+            // On the swap an echo is thrown on what is left of this track (rap more, pop a little), dying with it.
+            if swapped, flavor == .hiphop || flavor == .pop {
+                o.knobs.echoSec = Float(echoSec); o.knobs.echoSend = Float((flavor == .hiphop ? 0.35 : 0.2) * (1 - after))
+            }
         case .dj:
-            // This track: the filter sweeps up over its last 4 bars, an echo of a beat takes the last one; on the cut
-            // its sound stops and the echo rings out as it fades. The next track comes in on the cut, whole.
+            // This track: the filter sweeps up over its last 4 bars and its effect takes the end; on the cut its sound
+            // stops (an echo rings out as it fades). The next track comes in on the cut, whole.
             let f = min(1, max(0, (pos - start) / max(0.001, swap - start)))
             var e = beat; while e > 1.2 { e /= 2 }; while e < 0.3 { e *= 2 }
             o.knobs.echoSec = Float(e)
+            let bar = 4 * beat
             let last = Float(min(1, max(0, (f - 0.75) / 0.25)))
-            if pos < swap { o.knobs.highPassHz = Float(40 * pow(30, f)); o.knobs.echoSend = 0.5 * last; o.knobs.dry = 1 - 0.2 * last }
-            else { o.knobs.highPassHz = 1200; o.knobs.echoSend = 0; o.knobs.dry = 0 }
+            if pos < swap {
+                switch fx {
+                case .echo:
+                    o.knobs.highPassHz = Float(40 * pow(30, f)); o.knobs.echoSend = 0.5 * last; o.knobs.dry = 1 - 0.2 * last
+                case .repeater:
+                    // A roll over the last bar: the last beat loops, then a half, a quarter and an eighth of it.
+                    o.knobs.highPassHz = Float(40 * pow(15, f))
+                    let q = Int(floor((pos - (swap - bar)) / beat + 1e-6))
+                    if q >= 0 { o.knobs.repeatSec = Float(beat / pow(2, Double(min(3, q)))) }
+                    if q >= 3 { o.knobs.echoSend = 0.35 }
+                case .tapeStop:
+                    // The tape slows to a stop over the last two beats; the filter only thins it a little before.
+                    o.knobs.highPassHz = Float(40 * pow(4, f))
+                    o.knobs.tapeStop = Float(min(1, max(0, (pos - (swap - 2 * beat)) / (2 * beat))))
+                case .gate:
+                    // Over the last two bars a gate in eighths, then sixteenths, cuts deeper and deeper.
+                    o.knobs.highPassHz = Float(40 * pow(20, f))
+                    let g = (pos - (swap - 2 * bar)) / (2 * bar)
+                    if g >= 0 { o.knobs.gateSec = Float(g < 0.5 ? beat / 2 : beat / 4); o.knobs.gateDepth = Float(0.5 + 0.5 * min(1, g * 1.5)) }
+                }
+            } else {
+                o.knobs.highPassHz = 1200; o.knobs.echoSend = 0; o.knobs.dry = 0
+            }
             i.volume = pos >= swap ? 1 : 0
             o.volume = pos < swap ? 1 : Float(cos(min(1, max(0, (pos - swap) / max(0.001, end - swap))) * .pi / 2))
         }
+        if style != .dj { o.knobs.mid *= duck(pos) }
         return (o, i)
+    }
+
+    /// An echo's delay for a beat of `beat` s: the beat, halved or doubled into 0.25…0.6 s.
+    static func echo(_ beat: Double) -> Double {
+        guard beat > 0 else { return 0.5 }
+        var e = beat; while e > 0.6 { e /= 2 }; while e < 0.25 { e *= 2 }
+        return e
     }
 }
 

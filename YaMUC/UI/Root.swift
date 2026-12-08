@@ -13,7 +13,7 @@ struct YaMUCApp: App {
     }
 }
 
-private final class MiniFrames { var mini = CGRect.zero; var cover = CGRect.zero }
+private final class MiniFrames { let mini = FrameProbe(); let cover = FrameProbe() }
 
 private struct TabItem: Identifiable { let id: Int; let title: String; let icon: String }
 // The same drawings as on Android (res/drawable/ic_tab_*.xml).
@@ -45,7 +45,7 @@ struct RootView: View {
             if #available(iOS 26.1, *) { systemTabs } else { ownTabs }
             UpdateBanner().padding(.top, 4)
             if playerShown {
-                PlayerLayer(open: playerOpen, drag: $playerDrag, mini: frames.mini, miniCover: frames.cover, hero: hero,
+                PlayerLayer(open: playerOpen, drag: $playerDrag, mini: frames.mini.rect, miniCover: frames.cover.rect, hero: hero,
                             coverFrame: $coverFrame, onClose: closePlayer) { route in paths[tab].append(route) }
             }
             if let toast = app.toast {
@@ -90,7 +90,7 @@ struct RootView: View {
         // Folding only makes sense with the player on the bar.
         .tabBarMinimizeBehavior(app.player.current != nil ? .onScrollDown : .never)
         .tabViewBottomAccessory(isEnabled: app.player.current != nil && !barsHidden) {
-            AccessoryPlayer(hidden: playerShown, onFrame: { frames.mini = $0 }, onCoverFrame: { frames.cover = $0 }) { openPlayer() }
+            AccessoryPlayer(hidden: playerShown, frame: frames.mini, coverFrame: frames.cover) { openPlayer() }
         }
     }
 
@@ -131,7 +131,7 @@ struct RootView: View {
                 // Floating glass: the lists scroll on under the mini player and the tabs.
                 if !barsHidden {
                     VStack(spacing: 8) {
-                        MiniPlayer(hidden: playerShown, onFrame: { frames.mini = $0 }, onCoverFrame: { frames.cover = $0 }) { openPlayer() }
+                        MiniPlayer(hidden: playerShown, frame: frames.mini, coverFrame: frames.cover) { openPlayer() }
                         TabBar(selected: tab) { i in
                             if i == tab { select(i) } else { withAnimation(.easeInOut(duration: 0.18)) { select(i) } }
                         }

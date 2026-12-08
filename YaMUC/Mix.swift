@@ -7,7 +7,7 @@ enum Transition: String, CaseIterable, Identifiable {
     case none, crossfade, automix
     var id: String { rawValue }
     var title: String {
-        switch self { case .none: "Без перехода"; case .crossfade: "Кроссфейд"; case .automix: "Автомикс (бета)" }
+        switch self { case .none: "Без перехода"; case .crossfade: "Кроссфейд"; case .automix: "Автомикс" }
     }
     var subtitle: String {
         switch self {
@@ -50,7 +50,10 @@ struct Mix: Equatable {
 final class BassKnob: @unchecked Sendable {
     /// The three bands of an isolator (0…1, 1 = untouched), the filter, the track itself and its echo, and the level
     /// (dB, to match the next track's loudness to the playing one's).
-    struct Knobs { var low: Float = 1, mid: Float = 1, high: Float = 1, highPassHz: Float = 0, dry: Float = 1, echoSend: Float = 0, echoSec: Float = 0.5, trimDB: Float = 0 }
+    struct Knobs { var low: Float = 1, mid: Float = 1, high: Float = 1, highPassHz: Float = 0, dry: Float = 1, echoSend: Float = 0, echoSec: Float = 0.5, trimDB: Float = 0
+        /// The DJ effects: a beat repeat (the slice's length, s; 0 off), a tape stop (0…1: how far the tape has
+        /// slowed; 0 off) and a gate in time (its step, s, 0 off, and how deep it cuts, 0…1).
+        var repeatSec: Float = 0, tapeStop: Float = 0, gateSec: Float = 0, gateDepth: Float = 0 }
     private var lock = os_unfair_lock()
     private var value = Knobs()
     private func set(_ f: (inout Knobs) -> Void) { os_unfair_lock_lock(&lock); f(&value); os_unfair_lock_unlock(&lock) }
@@ -70,13 +73,13 @@ final class BassKnob: @unchecked Sendable {
     var atRest: Bool {
         os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }
         let v = value
-        return v.low == 1 && v.mid == 1 && v.high == 1 && v.highPassHz == 0 && v.dry == 1 && v.echoSend == 0 && fadeValue == nil
+        return v.low == 1 && v.mid == 1 && v.high == 1 && v.highPassHz == 0 && v.dry == 1 && v.echoSend == 0 && v.repeatSec == 0 && v.tapeStop == 0 && v.gateSec == 0 && fadeValue == nil
     }
     var describe: String {
         os_unfair_lock_lock(&lock); defer { os_unfair_lock_unlock(&lock) }
         let f = fadeValue.map { String(format: " fade %@ %.1f-%.1f", $0.out ? "out" : "in", $0.from, $0.to) } ?? ""
-        return String(format: "bands %.2f/%.2f/%.2f hp %.0f dry %.2f echo %.2f trim %.1f", value.low, value.mid, value.high, value.highPassHz,
-                      value.dry, value.echoSend, value.trimDB) + f
+        return String(format: "bands %.2f/%.2f/%.2f hp %.0f dry %.2f echo %.2f trim %.1f repeat %.3f tape %.2f gate %.3f/%.2f", value.low, value.mid, value.high, value.highPassHz,
+                      value.dry, value.echoSend, value.trimDB, value.repeatSec, value.tapeStop, value.gateSec, value.gateDepth) + f
     }
 
     /// How loud the sound comes in and goes out (peaks, falling), and when sound last went through (uptime, s).
@@ -129,6 +132,16 @@ struct Features {
     /// Onsets (kicks and hits) per `hop` seconds from `heardFrom`, for checking that two tracks' beats meet.
     var onset: [Float] = []
     var hop = 0.0116
+    /// Where the music changes most (a new section: verse, chorus, drop), on bar lines, seconds on the track.
+    var sections: [Double] = []
+    /// The last moment with sound (less than 30 dB under the loud parts); the rest is silence.
+    var lastSound = 0.0
+    /// Beats in a bar: 4, or 3 when the bass clearly repeats every three beats (a waltz). And how the bass on the
+    /// beats repeats every 2, 3 and 4 beats (correlations), for the log.
+    var meter = 4
+    var accents = (r2: 0.0, r3: 0.0, r4: 0.0)
+    /// How loud each second from `heardFrom` is, dB against the loud parts.
+    var levels: [Float] = []
 
     var hasGrid: Bool { beat > 0 }
     var heardTo: Double { heardFrom + Double(onset.count) * hop }
@@ -159,6 +172,55 @@ struct Features {
     func nearestBar(_ t: Double) -> Double { hasGrid ? downbeat + ((t - downbeat) / (beat * 4)).rounded() * beat * 4 : t }
     func barAtOrAfter(_ t: Double) -> Double { hasGrid ? downbeat + ceil((t - downbeat - 0.03) / (beat * 4)) * beat * 4 : t }
     func beatAtOrAfter(_ t: Double) -> Double { hasGrid ? downbeat + ceil((t - downbeat - 0.03) / beat) * beat : t }
+    /// How steadily the beat holds over `a`…`b`: the share of the grid's beats that land on a hit (an onset well above
+    /// the average there, within 35 ms). Nil with no grid or under 8 beats heard. A low share: beats skipped or the
+    /// tempo wandering, so a long beatmatched overlap would drift.
+    func beatFit(_ a: Double, _ b: Double) -> Double? {
+        guard hasGrid, !onset.isEmpty else { return nil }
+        let lo = max(a, heardFrom), hi = min(b, heardTo)
+        let i0 = Int(((lo - heardFrom) / hop).rounded()), i1 = Int(((hi - heardFrom) / hop).rounded())
+        guard i1 - i0 > 8 else { return nil }
+        var mean: Float = 0; for i in i0..<i1 { mean += onset[i] }; mean /= Float(i1 - i0)
+        let w = max(1, Int((0.035 / hop).rounded()))
+        var n = 0, hits = 0, t = beatAtOrAfter(lo)
+        while t < hi {
+            let c = Int(((t - heardFrom) / hop).rounded())
+            var m: Float = 0
+            for j in max(0, c - w)...min(onset.count - 1, c + w) { m = max(m, onset[j]) }
+            n += 1; if m >= 1.5 * mean { hits += 1 }
+            t += beat
+        }
+        return n >= 8 ? Double(hits) / Double(n) : nil
+    }
+    /// How loud `a`…`b` is on average, dB against the loud parts; nil outside what was heard.
+    func level(_ a: Double, _ b: Double) -> Double? {
+        let i = max(0, Int((a - heardFrom).rounded(.down))), j = min(levels.count, Int((b - heardFrom).rounded(.up)))
+        guard j > i else { return nil }
+        return Double(levels[i..<j].reduce(0, +)) / Double(j - i)
+    }
+    /// Where the beat comes back after the last run of skipped beats in `a`…`b` (a whole bar of grid beats with no
+    /// hit: a break, or the tempo wandering off the grid); nil when the beat holds all through.
+    func skips(_ a: Double, _ b: Double) -> Double? {
+        guard hasGrid, !onset.isEmpty else { return nil }
+        let lo = max(a, heardFrom), hi = min(b, heardTo)
+        let i0 = Int(((lo - heardFrom) / hop).rounded()), i1 = Int(((hi - heardFrom) / hop).rounded())
+        guard i1 - i0 > 8 else { return nil }
+        var mean: Float = 0; for i in i0..<i1 { mean += onset[i] }; mean /= Float(i1 - i0)
+        let w = max(1, Int((0.035 / hop).rounded()))
+        var run = 0, back: Double?, t = beatAtOrAfter(lo)
+        while t < hi {
+            let c = Int(((t - heardFrom) / hop).rounded())
+            var m: Float = 0
+            for j in max(0, c - w)...min(onset.count - 1, c + w) { m = max(m, onset[j]) }
+            if m >= 1.5 * mean { run = 0 } else { run += 1; if run >= 4 { back = t + beat } }
+            t += beat
+        }
+        return back
+    }
+    /// The first section change at least `minBars` bars after `t`, if any.
+    func sectionAfter(_ t: Double, minBars: Double) -> Double? { sections.first { $0 >= t + minBars * 4 * beat - 0.03 } }
+    /// The last section change at or before `t`, if any.
+    func sectionAtOrBefore(_ t: Double) -> Double? { sections.last { $0 <= t + 0.03 } }
 }
 
 /// Where a whole track's beats hit, for the screen to pulse with: 0…1 per hop, jumping on each kick and dying away.
@@ -377,6 +439,7 @@ enum Analyzer {
             let (period, conf) = steady || pBody <= 0 ? (pAll, cAll) : (pBody, cBody)
 
             var beat = 0.0, bpm = 0.0, down = 0.0
+            var meter = 4, accents = (r2: 0.0, r3: 0.0, r4: 0.0)
             if period > 0 {
                 var bestPhase = 0, phaseScore = -Double.infinity
                 for p in 0..<max(1, Int(period)) {
@@ -397,10 +460,30 @@ enum Analyzer {
                 beat = period * hopS; bpm = 60 / beat
                 down = start + (Double(bestPhase) + Double(bestBar) * period) * hopS
                 if conf < 0.06 { beat = 0 }
+                // Time signature: the bass on every beat, and how it repeats every 2, 3 and 4 beats. In 4/4 the kick
+                // comes back every 2 or 4 beats; a waltz's bass every 3, and much more than every 2 or 4.
+                var acc: [Double] = []
+                var bt = Double(bestPhase)
+                while bt < Double(count) {
+                    let c = Int(bt.rounded()); var m: Float = 0
+                    for j in max(0, c - 2)...min(count - 1, c + 2) { m = max(m, bass[j]) }
+                    acc.append(log(Double(m) + floor)); bt += period
+                }
+                if acc.count >= 32 {
+                    // Against the 12 beats around each (a loud chorus or a quiet verse is not an accent).
+                    let a = acc.indices.map { k -> Double in
+                        let w = acc[max(0, k - 6)...min(acc.count - 1, k + 6)]
+                        return acc[k] - w.reduce(0, +) / Double(w.count)
+                    }
+                    let zero = a.reduce(0) { $0 + $1 * $1 }
+                    func r(_ l: Int) -> Double { zero > 0 ? (0..<(a.count - l)).reduce(0.0) { $0 + a[$1] * a[$1 + l] } / zero : 0 }
+                    accents = (r(2), r(3), r(4))
+                    if accents.r3 > 0.4 && accents.r3 > accents.r2 + 0.2 && accents.r3 > accents.r4 + 0.2 { meter = 3 }
+                }
             }
             // Phrases: music changes every 8 bars (a new verse, the drop, the outro). Of the 8 ways to lay an 8-bar
             // grid on the bars, the one whose lines fall where the loudness and the bass change most. Same as Android.
-            var phrase = down, phraseSure = 0.0
+            var phrase = down, phraseSure = 0.0, sections: [Double] = []
             if beat > 0 {
                 let barH = 4 * period
                 let h0 = (down - start) / hopS
@@ -415,9 +498,16 @@ enum Analyzer {
                         e[b] = 10 * log10(sa / Double(max(1, z - a)) + 1e-12); l[b] = 10 * log10(sl / Double(max(1, z - a)) + 1e-12)
                     }
                     var sums = [Double](repeating: 0, count: 8), ns = [Int](repeating: 0, count: 8)
+                    var novs = [Double](repeating: 0, count: nb)
                     for b in 2..<(nb - 1) {
                         let nov = abs((e[b] + e[b + 1]) - (e[b - 1] + e[b - 2])) / 2 + 0.5 * abs((l[b] + l[b + 1]) - (l[b - 1] + l[b - 2])) / 2
-                        sums[b % 8] += nov; ns[b % 8] += 1
+                        sums[b % 8] += nov; ns[b % 8] += 1; novs[b] = nov
+                    }
+                    // Sections: bars where the music changes far more than usual (a local peak, 1σ above the mean).
+                    let nm = novs.reduce(0, +) / Double(max(1, nb - 3))
+                    let nsd = (novs[2..<(nb - 1)].reduce(0) { $0 + ($1 - nm) * ($1 - nm) } / Double(max(1, nb - 3))).squareRoot()
+                    for b in 2..<(nb - 1) where novs[b] > nm + nsd && novs[b] >= novs[b - 1] && novs[b] >= (b + 1 < nb ? novs[b + 1] : 0) {
+                        sections.append(start + (d0 + Double(b) * barH) * hopS)
                     }
                     let avg = (0..<8).map { ns[$0] > 0 ? sums[$0] / Double(ns[$0]) : 0 }
                     let k = avg.indices.max { avg[$0] < avg[$1] } ?? 0
@@ -431,6 +521,11 @@ enum Analyzer {
                              bodyEnd: t(bodyEnd), steady: steady && beat > 0, introDb: introDb)
             f.phrase = phrase; f.phraseSure = phraseSure; f.loudDb = ref
             f.onset = onset.map(Float.init); f.hop = hopS
+            f.sections = sections
+            f.lastSound = t(all.lastIndex { 10 * log10(Double($0) + 1e-12) > ref - 30 } ?? (count - 1))
+            f.meter = beat > 0 ? meter : 4; f.accents = accents
+            // A second's level, every second (the smoothing runs over the second before each point).
+            f.levels = (0..<Int(Double(count) * hopS)).map { s in Float(db[min(count - 1, Int((Double(s + 1) / hopS).rounded()) - 1)] - ref) }
             return f
         }
     }

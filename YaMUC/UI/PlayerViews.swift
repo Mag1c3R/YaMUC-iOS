@@ -1,5 +1,28 @@
 import SwiftUI
 
+/// Where a view is in the window, asked for when needed. SwiftUI's global space is not the window's for the
+/// mini player on the system tab bar: the bar hosts it apart, so its «global» frame starts at the top of the
+/// screen and the full player grew out of there. UIKit's own conversion is the window's for both.
+final class FrameProbe {
+    fileprivate weak var view: UIView?
+    var rect: CGRect {
+        guard let v = view, v.window != nil else { return .zero }
+        return v.convert(v.bounds, to: nil)
+    }
+}
+
+struct FrameProbeView: UIViewRepresentable {
+    let probe: FrameProbe
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView()
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        probe.view = v
+        return v
+    }
+    func updateUIView(_ v: UIView, context: Context) { probe.view = v }
+}
+
 /// The mini player on the system tab bar (iOS 26.1 and later), as in Apple Music: above the tabs, or between
 /// the current tab and search when scrolling down has folded the bar. The bar gives it its glass.
 @available(iOS 26.1, *)
@@ -7,16 +30,16 @@ struct AccessoryPlayer: View {
     @Environment(AppModel.self) private var app
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
     var hidden = false
-    var onFrame: (CGRect) -> Void = { _ in }
-    var onCoverFrame: (CGRect) -> Void = { _ in }
+    var frame: FrameProbe? = nil
+    var coverFrame: FrameProbe? = nil
     let onOpen: () -> Void
     var body: some View {
         if let t = app.player.current {
-            MiniRow(track: t, style: placement == .inline ? .inline : .bar, onCoverFrame: onCoverFrame)
+            MiniRow(track: t, style: placement == .inline ? .inline : .bar, coverProbe: coverFrame)
                 .contentShape(Rectangle())
                 .onTapGesture(perform: onOpen)
                 .gesture(DragGesture(minimumDistance: 20).onEnded { v in if v.translation.height < -30 { onOpen() } })
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { onFrame($0) }
+                .background { if let frame { FrameProbeView(probe: frame) } }
                 .opacity(hidden ? 0 : 1)
                 .allowsHitTesting(!hidden)
         }
@@ -27,17 +50,17 @@ struct MiniPlayer: View {
     @Environment(AppModel.self) private var app
     /// The full player's card is on screen and stands in for this one.
     var hidden = false
-    var onFrame: (CGRect) -> Void = { _ in }
-    var onCoverFrame: (CGRect) -> Void = { _ in }
+    var frame: FrameProbe? = nil
+    var coverFrame: FrameProbe? = nil
     let onOpen: () -> Void
     var body: some View {
         if let t = app.player.current {
-            MiniRow(track: t, onCoverFrame: onCoverFrame)
+            MiniRow(track: t, coverProbe: coverFrame)
                 .glassSurface(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
                 .onTapGesture(perform: onOpen)
                 .gesture(DragGesture(minimumDistance: 20).onEnded { v in if v.translation.height < -30 { onOpen() } })
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { onFrame($0) }
+                .background { if let frame { FrameProbeView(probe: frame) } }
                 .opacity(hidden ? 0 : 1)
                 .allowsHitTesting(!hidden)
         }
@@ -52,13 +75,13 @@ struct MiniRow: View {
     /// card: our own floating glass; bar: on the system tab bar; inline: in the folded bar, between the tab and search.
     enum Style { case card, bar, inline }
     var style = Style.card
-    var onCoverFrame: (CGRect) -> Void = { _ in }
+    var coverProbe: FrameProbe? = nil
     var body: some View {
         let t = track
         let card = style == .card
         HStack(spacing: style == .inline ? 8 : 10) {
             CoverView(uri: t.coverUri, size: card ? 42 : style == .bar ? 32 : 28, radius: card ? 14 : 7)
-                .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { onCoverFrame($0) }
+                .background { if let coverProbe { FrameProbeView(probe: coverProbe) } }
                 .opacity(showCover ? 1 : 0)
             VStack(alignment: .leading, spacing: 2) {
                 Text(t.fullTitle).font(.subheadline.weight(.semibold)).lineLimit(1)
@@ -571,18 +594,26 @@ private struct SeekBar: View {
                 ZStack(alignment: .leading) {
                     Rectangle().fill(.white.opacity(touching ? 0.24 : 0.16))
                     Rectangle().fill(Theme.accent.opacity(touching ? 1 : 0.88)).frame(width: w * v)
+                        // The place is never animated: a jump (a swap, a skip) is shown as a jump.
+                        .animation(nil, value: v)
                 }
                 // The played part ends square; the line's own ends are round.
                 .frame(width: w, height: line)
                 .clipShape(Capsule())
-                // While tracks are being mixed the line glows, breathing.
+                // While tracks are being mixed the line glows, breathing. The breath is worked out from the clock,
+                // not animated: an animation there also carried the glow's width, so at the swap (the place jumps
+                // to the next track's start) a blurred ghost of the line slid back across the bar.
                 .background {
                     if badge != nil {
-                        Capsule().fill(Theme.accent).frame(width: max(line, w * v), height: line)
-                            .frame(width: w, alignment: .leading)
-                            .blur(radius: 7)
-                            .phaseAnimator([0.35, 0.8]) { glow, a in glow.opacity(a) } animation: { _ in .easeInOut(duration: 1.2) }
-                            .transition(.opacity)
+                        TimelineView(.animation) { ctx in
+                            let t = ctx.date.timeIntervalSinceReferenceDate
+                            Capsule().fill(Theme.accent).frame(width: max(line, w * v), height: line)
+                                .frame(width: w, alignment: .leading)
+                                .blur(radius: 7)
+                                .opacity(0.575 - 0.225 * cos(t * .pi / 1.2))
+                        }
+                        .transaction { $0.animation = nil }
+                        .transition(.opacity)
                     }
                 }
                 .offset(x: pad)
