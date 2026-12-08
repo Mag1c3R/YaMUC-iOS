@@ -787,15 +787,18 @@ final class Player {
     /// Dance music mixes over long phrases, rap over a few bars (or a cut), pop in between; rock, acoustic and
     /// classical music is not beatmatched at all. Same as Android's.
     enum GenreClass: Int, Comparable {
-        case acoustic, hiphop, pop, dance
+        case acoustic, rock, hiphop, pop, dance
         static func < (a: Self, b: Self) -> Bool { a.rawValue < b.rawValue }
+        /// The kind of mix a genre gets, read off its family on `GenreTree` (the one list of genres for both rules).
         init?(_ genre: String?) {
-            guard let g = genre?.lowercased(), !g.isEmpty else { return nil }
-            func has(_ w: [String]) -> Bool { w.contains { g.contains($0) } }
-            if has(["rock", "metal", "punk", "alternative", "classical", "jazz", "folk", "bard", "blues", "country", "soundtrack", "acoustic", "ambient", "romance", "newage"]) { self = .acoustic }
-            else if has(["rap", "hip", "trap", "phonk", "grime", "drill"]) { self = .hiphop }
-            else if has(["dance", "electr", "house", "techno", "trance", "dnb", "drum", "bass", "dubstep", "edm", "club", "disco", "breakbeat", "garage", "idm"]) { self = .dance }
-            else { self = .pop }
+            guard let f = GenreTree.family(genre) else { return nil }
+            switch f {
+            case .acoustic: self = .acoustic
+            case .rock: self = .rock
+            case .urban: self = .hiphop
+            case .electronic: self = .dance
+            case .pop: self = .pop
+            }
         }
         /// For a pair: the stricter of the two known kinds (pop when neither is known).
         static func pair(_ a: String?, _ b: String?) -> GenreClass { [Self(a), Self(b)].compactMap { $0 }.min() ?? .pop }
@@ -804,12 +807,13 @@ final class Player {
         var leads: [Int] { switch self { case .dance: [24, 16]; case .hiphop: [8, 4]; default: [16, 8] } }
         /// The overlap (bars) that scores full marks.
         var fullBars: Double { switch self { case .dance: 28; case .hiphop: 6; default: 16 } }
-        var name: String { switch self { case .acoustic: "acoustic"; case .hiphop: "hiphop"; case .pop: "pop"; case .dance: "dance" } }
+        var name: String { switch self { case .acoustic: "acoustic"; case .rock: "rock"; case .hiphop: "hiphop"; case .pop: "pop"; case .dance: "dance" } }
     }
 
     /// How well two genres go together, 0…1, on a tree of families: the same genre 1, the same family (rap and
     /// R&B, house and techno) 0.85, neighbouring families (pop and dance, pop and rap, rap and dance) 0.6–0.65, pop
-    /// and rock 0.5, the rest less; unknown 0.75. Below 0.4 two tracks are not blended. Same as Android's.
+    /// and rock 0.5, the rest less; unknown 0.75. Below 0.4 two tracks are not blended, below 0.7 only the shorter
+    /// blend is tried. `GenreClass` (the mix's style) is read off the same families. Same as Android's.
     enum GenreTree {
         enum Family: Int { case acoustic, rock, urban, electronic, pop }
         static func family(_ genre: String?) -> Family? {
@@ -903,8 +907,8 @@ final class Player {
             }
             start = max(start, min(earliest, end - 4))
             let nextStart = max(0, (inn?.firstSound ?? 0) - 0.1)
-            // Plain for acoustic music; the rest is filtered: this track thins out while the next one's bass waits.
-            let flavor: MixScript.Flavor = cls == .acoustic ? .plain : .filtered
+            // Plain for acoustic music and rock; the rest is filtered: this track thins out while the next one's bass waits.
+            let flavor: MixScript.Flavor = cls <= .rock ? .plain : .filtered
             let duck = duckWindow(start, end) { nextStart + ($0 - start) }
             NSLog("YMUC automix plan: %@", "\(cur)→\(next) FADE \(String(format: "%.1f-%.1f", start, end)) (\(String(format: "%.1f", end - start)) s, \(shape < 1 ? "under its own fade" : "loud ending")) " +
                   "dead air cut at \(String(format: "%.1f", lastSound)) of \(String(format: "%.1f", d)) next from \(String(format: "%.2f", nextStart)), trim in \(String(format: "%.1f", trimIn)) dB, " +
@@ -918,7 +922,9 @@ final class Player {
         // Android's. Pop that ends on its own fades instead; rock and acoustic music always does.
         func fallback(_ why: String, _ best: Double? = nil) -> MixPlan {
             guard let o = out, o.hasGrid else { return fade(why) }
-            if cls == .acoustic { return fade("\(cls.name) music is not cut; \(why)") }
+            // A cut counts bars of four beats: a waltz (on either side) fades instead.
+            if o.meter != 4 || (inn?.meter ?? 4) != 4 { return fade("time signature \(o.meter)/4 and \(inn?.meter ?? 4)/4; \(why)") }
+            if cls <= .rock { return fade("\(cls.name) music is not cut; \(why)") }
             if cls == .pop, natural != nil { return fade("it ends on its own; \(why)") }
             let bar = 4 * o.beat
             let sure = o.phraseSure >= 0.15
@@ -951,12 +957,13 @@ final class Player {
         }
         if cls == .acoustic { return fade("\(cls.name) music is not beatmatched") }
         guard let o = out, let i = inn else { return fallback("not analysed") }
-        guard stretchOk else { return fallback(String(format: "tempo %.1f/%.1f is more than ±8 %% apart", o.bpm, i.bpm)) }
-        guard o.hasGrid, i.hasGrid else { return fallback("no beat grid") }
-        // Time signatures: a waltz is not beatmatched (its bars are not this grid's), nor with a 4/4 track.
+        // Time signatures first: a waltz is not beatmatched (its bars are not this grid's), nor with a 4/4 track, nor
+        // cut on bars of four beats when the tempos are apart. It fades.
         let meterNote = String(format: "meter %d/4 (%.2f/%.2f/%.2f) and %d/4 (%.2f/%.2f/%.2f)", o.meter, o.accents.r2, o.accents.r3, o.accents.r4,
                                i.meter, i.accents.r2, i.accents.r3, i.accents.r4)
         if o.meter != 4 || i.meter != 4 { return fade("time signature: \(meterNote)") }
+        guard stretchOk else { return fallback(String(format: "tempo %.1f/%.1f is more than ±8 %% apart", o.bpm, i.bpm)) }
+        guard o.hasGrid, i.hasGrid else { return fallback("no beat grid") }
         if genreFit < 0.4 { return fallback(String(format: "genres too far apart (%.2f)", genreFit)) }
 
         let beat = o.beat, bar = 4 * beat, phrase = 8 * bar
@@ -974,7 +981,9 @@ final class Player {
         let fit = fits.compactMap { $0 }.min()
         let fitNote = "beat fit \(fits.map { $0.map { String(format: "%.2f", $0) } ?? "-" }.joined(separator: "/"))"
         if let fit, fit < 0.45 { return fallback("unsteady beat (\(fitNote))") }
-        let leads = (fit ?? 1) < 0.65 ? [cls.leads.last!] : cls.leads
+        // Genres a step apart (pop and rap, rock and pop: under 0.7 on the tree) get the shorter blend only, as a shaky beat.
+        let shortGenre = genreFit < 0.7
+        let leads = (fit ?? 1) < 0.65 || shortGenre ? [cls.leads.last!] : cls.leads
 
         // Where the basses may swap: the last phrase start before the end of the music (or up to two phrases
         // earlier), and the last section change if it is elsewhere.
@@ -1045,11 +1054,9 @@ final class Player {
                         var lv = 0.0
                         do { var p = start; let upAt = hard ? m - beat / 2 : midFrom; while p < upAt { if i.voiced(inTime(p)) { lv += 0.5 }; p += 0.5 } }
                         let lead_ = 0.08 * min(1, lv / 4)
-                        // Genres: up to +0.03 for the same one, −0.01 for neighbouring families.
-                        let gs = 0.1 * (genreFit - 0.7)
-                        let score = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov + sec - 0.04 * Double(shift) + tr - lead_ + gs
-                        let parts = String(format: "tempo %.2f keys %.2f(%@) voices %.2f(%.1fs) phrase %.2f overlap %.2f sections %.2f trend %+.1fdB(%+.2f) lead voice %.1fs(-%.2f) genre %+.2f",
-                                           t, hs, h.map { String(format: "%.2f", $0) } ?? "-", vs, v, ph, ov, sec, trend, tr, lv, lead_, gs)
+                        let score = 0.25 * t + 0.25 * hs + 0.25 * vs + 0.15 * ph + 0.10 * ov + sec - 0.04 * Double(shift) + tr - lead_
+                        let parts = String(format: "tempo %.2f keys %.2f(%@) voices %.2f(%.1fs) phrase %.2f overlap %.2f sections %.2f trend %+.1fdB(%+.2f) lead voice %.1fs(-%.2f)",
+                                           t, hs, h.map { String(format: "%.2f", $0) } ?? "-", vs, v, ph, ov, sec, trend, tr, lv, lead_)
                         cands.append(Cand(shift: shift, lead: lead, start: start, swap: swap, end: end, nextStart: nextStart, hardMid: hard,
                                           midFrom: midFrom, midTo: midTo, rate: ratio0, score: score, parts: parts,
                                           where_: "\(sw.section ? "section" : "phrase") swap, next on \(anchor.section ? "its first section" : abs(anchor.at - drop) < 0.05 ? "its drop" : "a phrase by its drop")"))
@@ -1099,12 +1106,14 @@ final class Player {
         var u = drawn == "best" ? 0 : seed(cur, next, "pick") * weights.reduce(0, +), k = 0
         while k < pool.count - 1 && u >= weights[k] { u -= weights[k]; k += 1 }
         let (c, best, syncNote, _) = pool[k]
-        let duck = duckWindow(c.start, c.end) { c.nextStart + ($0 - c.start) * c.rate }
+        // The voice duck only where both mids are up: before, the next one's voice is not heard (its mids are down);
+        // after, this one's are gone. A mid swap on a beat leaves nothing to duck.
+        let duck = c.hardMid ? nil : duckWindow(c.midFrom, c.midTo) { c.nextStart + ($0 - c.start) * c.rate }
         let flavor: MixScript.Flavor = cls == .dance ? .dance : cls == .hiphop ? .hiphop : .pop
         NSLog("YMUC automix plan: %@", "\(cur)→\(next) BLEND mix \(String(format: "%.1f-%.1f", c.start, c.end)) overlap \(String(format: "%.1f", c.end - c.start)) s " +
               "(\(Int(((c.end - c.start) / bar).rounded())) bars, lead \(c.lead)) swap \(String(format: "%.2f", c.swap)) (phrase \(o.onPhrase(c.swap)), \(c.shift) earlier; \(c.where_)) " +
               "mids \(c.hardMid ? "cut on a beat" : "crossfade") next from \(String(format: "%.2f", c.nextStart)) ratio \(String(format: "%.3f", c.rate)) " +
-              "trim in \(String(format: "%.1f", trimIn)) out \(String(format: "%.1f", trimOut)) dB score \(String(format: "%.2f", best)) (\(drawn) \(k + 1) of \(pool.count)\(sure ? "" : ", none beatmatched")): \(c.parts); \(syncNote); \(fitNote); \(genreNote); " +
+              "trim in \(String(format: "%.1f", trimIn)) out \(String(format: "%.1f", trimOut)) dB score \(String(format: "%.2f", best)) (\(drawn) \(k + 1) of \(pool.count)\(sure ? "" : ", none beatmatched")): \(c.parts); \(syncNote); \(fitNote); \(genreNote)\(shortGenre ? ", shorter blend" : ""); " +
               "\(meterNote); style \(flavor), echo \(String(format: "%.2f", MixScript.echo(beat))) s, voice duck \(duckNote(duck))\(skipNote)")
         var p = MixPlan(current: cur, next: next, kind: .automix, duration: d, start: c.start, swap: c.swap, end: c.end, nextStart: c.nextStart, inAt: c.start,
                         rate: Float(c.rate), beat: beat, aligned: true, style: .blend, outSpeed: Float(1 / c.rate), midFrom: c.midFrom, midTo: c.midTo,
