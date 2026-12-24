@@ -118,6 +118,8 @@ function Install-YamucRemote {
         $out = Tv install -r $apk
         if ($out -match 'UPDATE_INCOMPATIBLE') { $null = Tv uninstall $pkg; $out = Tv install $apk }
         if ($out -match 'INSTALL_FAILED|rror|ailure' -or -not (Test-Installed)) { throw "Телевизор не принял помощника: $out" }
+        # Чтобы помощник мог ставить свои новые версии.
+        $null = Tv shell "appops set $pkg REQUEST_INSTALL_PACKAGES allow; appops set --uid $pkg REQUEST_INSTALL_PACKAGES allow 2>/dev/null; true"
         # Чужие службы в этом списке остаются: наша только добавляется.
         $list = Get-Services
         if (-not (Test-Service $list)) { if ($list) { $list = $list + ':' + $service } else { $list = $service } }

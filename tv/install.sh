@@ -99,6 +99,8 @@ install() {
         *UPDATE_INCOMPATIBLE*) tv uninstall "$PKG" >/dev/null; out=$(tv install "$apk") ;;
     esac
     case "$out" in *Success*) ;; *) installed && case "$out" in *INSTALL_FAILED*|*rror*|*ailure*) false ;; esac || die "Телевизор не принял помощника: $out" ;; esac
+    # Чтобы помощник мог ставить свои новые версии.
+    tv shell "appops set $PKG REQUEST_INSTALL_PACKAGES allow; appops set --uid $PKG REQUEST_INSTALL_PACKAGES allow 2>/dev/null; true" >/dev/null
     # Чужие службы в этом списке остаются: наша только добавляется.
     list=$(services)
     case ":$list:" in *":$PKG/"*) ;; *) list=${list:+$list:}$SERVICE ;; esac
