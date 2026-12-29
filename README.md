@@ -4,13 +4,16 @@
 
 <p>
   <img src="docs/home.png" width="250" alt="Главная: «Мне нравится», «Лента новинок», новинки ваших артистов">
-  <img src="docs/wave.png" width="250" alt="Вкладка «Моя волна» и настройки волны">
+  <img src="docs/wave.png" width="250" alt="Вкладка «Моя волна» и кнопка настройки">
   <img src="docs/player.png" width="250" alt="Плеер: перемешивание, повтор, текст, очередь, «Волна по треку»">
 </p>
 <p>
   <img src="docs/lyrics.png" width="250" alt="Текст песни бежит по словам, с произношением над ними">
   <img src="docs/feed.png" width="250" alt="«Лента новинок»: новые релизы один за другим">
   <img src="docs/search.png" width="250" alt="Поиск: треки из базы с пометкой UNC">
+</p>
+<p>
+  <img src="docs/landscape.png" width="758" alt="Плеер на боку: обложка, а рядом бегущий текст с произношением">
 </p>
 
 ## Что умеет
