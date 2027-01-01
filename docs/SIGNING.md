@@ -2,6 +2,8 @@
 
 YaMUC распространяется файлом `YaMUC.ipa` без сертификата: его подписывает тот, кто ставит.
 
+**[Скачать YaMUC.ipa](https://github.com/Mag1c3R/YaMUC-iOS/releases/latest/download/YaMUC.ipa)** · iOS 17 или новее
+
 ## Установка через GBox
 
 Так же в ESign и Scarlet; названия пунктов зависят от версии программы.
